@@ -12,7 +12,6 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
-    ChatMemberUpdated,
     ChatPermissions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -25,9 +24,31 @@ if not TOKEN:
     raise RuntimeError("Укажи токен бота в переменной окружения BOT_TOKEN.")
 MAIN_ADMIN_ID = 5887489602
 
-CHATCRAWLER_API_KEY = os.getenv("CHATCRAWLER_API_KEY")
+# False — проверка через ChatCrawler полностью выключена (ключ не используется).
+# Когда ChatCrawler одобрит план, поставьте True.
+ANTISCAM_ENABLED = False
+CHATCRAWLER_API_KEY = (
+    os.getenv("CHATCRAWLER_API_KEY") if ANTISCAM_ENABLED else None
+)
 CHATCRAWLER_URL = "https://chatcrawler.app/api/v2"
 ANTISCAM_CACHE_DAYS = 30
+# True — бот пишет в чат результат проверки каждого новичка (и когда всё чисто).
+# False — только когда найден скам или фейк.
+ANTISCAM_REPORT_ALL = True
+LAST_ANTISCAM_ERROR = ""  # причина последней неудачной проверки
+
+# Версия бота (показывается в статусных сообщениях).
+BOT_VERSION = "1.1"
+# Как часто бот пишет «я активен».
+STATUS_INTERVAL_HOURS = 2
+# True — новое статусное сообщение заменяет предыдущее (в чате не копится мусор).
+STATUS_DELETE_PREVIOUS = True
+START_TIME = datetime.now(timezone.utc)
+REQUIRED_TABLES = (
+    "warns", "ranks", "known_chats", "triggers", "trigger_chats",
+    "usernames", "user_names", "user_stats", "daily_activity",
+    "antiscam_checks", "status_messages",
+)
 # True — автоматически банить новичка, помеченного как скам.
 # False — только предупредить чат (безопаснее).
 ANTISCAM_AUTO_BAN = False
@@ -45,7 +66,7 @@ HELP_TEXT = (
     "варны — посмотреть свои варны или варны участника (ответом)\n"
     "разварн — снять последний варн (ответом)\n"
     "мут 30 минут — ограничить отправку сообщений (ответом)\n"
-    "размут — снять мут (ответом)\n"
+    "размут — снять мут (ответом или «размут @username» / «размут ID»)\n"
     "бан — заблокировать участника (ответом)\n"
     "разбан — снять бан (ответом на сообщение или «разбан @username» / «разбан ID»)\n\n"
     "👑 УПРАВЛЕНИЕ РАНГАМИ:\n"
@@ -54,6 +75,7 @@ HELP_TEXT = (
     "кто я — карточка профиля (кто ты — ответом, кто @username — по нику)\n"
     "топ дня / топ недели / топ месяца / топ года / топ вся — рейтинг сообщений\n"
     "проверить — проверка участника на скам (ответом, «проверить @username» или «проверить ID»)\n"
+    "статус — версия бота и проверка его работы\n"
     "выдать ранг [название] — выдать ранг (ответом)\n"
     "снять ранг — снять ранг (ответом)\n"
     "снять полномочия — снять свои полномочия (главный админ: «снять полномочия @username» или ответом — у другого)\n\n"
@@ -290,6 +312,12 @@ def init_db():
             )
         """)
         con.execute("""
+            CREATE TABLE IF NOT EXISTS status_messages (
+                chat_id INTEGER PRIMARY KEY,
+                message_id INTEGER
+            )
+        """)
+        con.execute("""
             CREATE TABLE IF NOT EXISTS user_stats (
                 chat_id INTEGER,
                 user_id INTEGER,
@@ -326,9 +354,19 @@ def init_db():
                     )
 
 
+ANTISCAM_HEALTH = {"status": "unknown", "detail": ""}
+
+
+def set_antiscam_health(status, detail=""):
+    ANTISCAM_HEALTH["status"] = status
+    ANTISCAM_HEALTH["detail"] = detail
+
+
 async def check_chatcrawler(user_id):
+    global LAST_ANTISCAM_ERROR
     if not CHATCRAWLER_API_KEY:
         return None
+    LAST_ANTISCAM_ERROR = ""
 
     now = datetime.now(timezone.utc)
 
@@ -366,11 +404,18 @@ async def check_chatcrawler(user_id):
                 timeout=aiohttp.ClientTimeout(total=15)
             ) as response:
                 if response.status != 200:
+                    body = (await response.text())[:300]
+                    LAST_ANTISCAM_ERROR = f"код ответа {response.status}"
+                    set_antiscam_health("fail", f"код {response.status}")
+                    print(f"ChatCrawler: код {response.status}, ответ: {body}")
                     return None
                 result = await response.json()
 
         accounts = result.get("data", {}).get("accounts", [])
         if not accounts:
+            LAST_ANTISCAM_ERROR = "в ответе нет данных об аккаунте"
+            set_antiscam_health("ok")  # сервис ответил, просто аккаунта нет
+            print(f"ChatCrawler: пустой список аккаунтов, ответ: {str(result)[:300]}")
             return None
 
         account = accounts[0]
@@ -391,10 +436,13 @@ async def check_chatcrawler(user_id):
                 now.isoformat()
             ))
 
+        set_antiscam_health("ok")
         return account
 
     except Exception as e:
-        print(f"ChatCrawler error: {e}")
+        LAST_ANTISCAM_ERROR = f"ошибка {type(e).__name__}"
+        set_antiscam_health("fail", type(e).__name__)
+        print(f"ChatCrawler error: {e!r}")
         return None
 
 def get_rank(chat_id, user_id):
@@ -1189,25 +1237,472 @@ def format_scam_report(user_id, result):
     return "\n".join(lines)
 
 
+# ---------- Проверка ника и имени на «Имя Фамилия» латиницей ----------
+# True — проверять ник (@username) и имя новичка при входе в чат.
+NAME_CHECK_ENABLED = True
+# True — считать «подозрительными» только обычные английские имена из списка
+# ниже (john_smith, Emily Brown). False — любые два латинских слова
+# (в т.ч. транслит: ivan_petrov, Ivan Petrov).
+NAME_CHECK_ENGLISH_ONLY = True
+
+# True — ловить ники с русским именем/отчеством/фамилией латиницей
+# (FillipAndreevich, SergeiIvanov, elena_petrova...).
+NAME_CHECK_RUSSIAN_TRANSLIT = True
+
+# True — отмечать новичков БЕЗ ника, у которых имя вида «Имя Фамилия»
+# кириллицей (как «Лера Мельник»). Правило слабое: так выглядят и боты,
+# и обычные люди, поэтому бот только предупреждает админов.
+NAME_CHECK_NO_USERNAME = True
+
+# True — бот сам наказывает подозрительных новичков:
+#   • нет ника + имя «Имя Фамилия» -> мут без срока, тег главных админов;
+#   • ник И имя оба похожи на «Имя Фамилия» -> бан, сообщение главному админу.
+# False — только предупреждение в чат (без мута и бана).
+NAME_CHECK_PUNISH = True
+
+# True — для нормальных новичков тоже присылать карточку «проверка пройдена».
+NAME_CHECK_REPORT_OK = True
+
+# Частые английские имена (можно дополнять своими, строчными буквами).
+ENGLISH_FIRST_NAMES = {
+    "james", "john", "robert", "michael", "william", "david", "richard",
+    "joseph", "thomas", "charles", "daniel", "matthew", "anthony", "mark",
+    "donald", "steven", "paul", "andrew", "joshua", "kevin", "brian",
+    "george", "edward", "ryan", "jacob", "gary", "nicholas", "eric",
+    "jonathan", "justin", "scott", "brandon", "benjamin", "samuel", "frank",
+    "gregory", "raymond", "patrick", "jack", "dennis", "jerry", "tyler",
+    "aaron", "henry", "adam", "nathan", "peter", "zachary", "kyle", "alex",
+    "mary", "patricia", "jennifer", "linda", "elizabeth", "barbara", "susan",
+    "jessica", "sarah", "karen", "emily", "emma", "olivia", "sophia",
+    "isabella", "mia", "amelia", "charlotte", "harper", "evelyn", "abigail",
+    "ashley", "megan", "lauren", "hannah", "samantha", "rachel", "anna",
+    "laura", "julia", "alice", "grace", "victoria", "natalie", "lily",
+    "chloe", "kate", "katie", "nicole", "amanda", "stephanie", "melissa",
+    "rebecca", "michelle", "kimberly", "lisa", "nancy", "sandra", "ashlee",
+    "jane", "helen", "sophie", "ella", "lucy", "ruby", "zoe", "eva",
+    "luke", "oliver", "liam", "noah", "ethan", "mason", "logan", "lucas",
+    "harry", "jake", "dylan", "chris", "tom", "tim", "sam", "ben", "max",
+}
+
+# имя_фамилия, имя.фамилия, имя_фамилия123
+_NAME_SEP_RE = re.compile(r"^([a-z]{2,})[._]([a-z]{2,})\d{0,6}$")
+# имяфамилия слитно, с цифрами на конце: emilyjohnson, jamessmith99
+_NAME_GLUED_RE = re.compile(r"^([a-z]{4,}?)([a-z]{4,})\d{0,6}$")
+_LATIN_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z'\-]{1,}$")
+
+
+def username_looks_like_name(username):
+    """True, если ник похож на «имя_фамилия» латиницей."""
+    if not username:
+        return False
+    u = username.lower()
+    match = _NAME_SEP_RE.match(u)
+    if match:
+        if not NAME_CHECK_ENGLISH_ONLY:
+            return True
+        return match.group(1) in ENGLISH_FIRST_NAMES
+    # Слитное написание определяем только по списку имён (иначе слишком
+    # много ложных срабатываний). Имя берём от 4 букв, фамилию — от 4 букв.
+    for first in ENGLISH_FIRST_NAMES:
+        if len(first) >= 4 and u.startswith(first):
+            if re.fullmatch(r"[a-z]{4,}\d{0,6}", u[len(first):]):
+                return True
+    return False
+
+
+_PATRONYMIC_RE = re.compile(r"[a-z]{3,}(ovich|evich|ovna|evna)\d{0,6}$")
+_CAMEL_TWO_RE = re.compile(r"^([A-Z][a-z]{2,})([A-Z][a-z]{2,})\d{0,6}$")
+_RU_SURNAME_END = (
+    "ov", "ova", "ev", "eva", "sky", "skaya", "enko",
+    "ovich", "evich", "ovna", "evna",
+)
+
+
+def username_looks_like_ru_name(username):
+    """True, если ник — русское имя + отчество/фамилия латиницей."""
+    if not username:
+        return False
+    lower = username.lower()
+    # отчество на конце: FillipAndreevich, ivan_petrovich
+    if _PATRONYMIC_RE.search(lower):
+        return True
+    # два слова с заглавными: SergeiIvanov, ElenaPetrova
+    match = _CAMEL_TWO_RE.match(username)
+    if match and len(match.group(2)) >= 5:
+        return match.group(2).lower().endswith(_RU_SURNAME_END)
+    # то же через _ или .: sergei_ivanov, elena.petrova
+    match = _NAME_SEP_RE.match(lower)
+    if match and len(match.group(2)) >= 5:
+        return match.group(2).endswith(_RU_SURNAME_END)
+    return False
+
+
+_CYR_WORD_RE = re.compile(r"^[А-ЯЁ][а-яё]{2,}(-[А-ЯЁ][а-яё]{2,})?$")
+
+
+def cyrillic_two_word_name(full_name):
+    """True, если имя — ровно два слова кириллицей с заглавной: «Лера Мельник»."""
+    parts = (full_name or "").split()
+    return len(parts) == 2 and all(_CYR_WORD_RE.match(w) for w in parts)
+
+
+def display_name_looks_like_name(full_name):
+    """True, если имя в профиле — это два латинских слова: «John Smith»."""
+    parts = (full_name or "").split()
+    if len(parts) != 2:
+        return False
+    first, last = parts
+    if not (_LATIN_WORD_RE.match(first) and _LATIN_WORD_RE.match(last)):
+        return False
+    if not (first[0].isupper() and last[0].isupper()):
+        return False
+    if NAME_CHECK_ENGLISH_ONLY:
+        return first.lower() in ENGLISH_FIRST_NAMES
+    return True
+
+
+def name_check_reasons(user):
+    """Список причин, по которым ник/имя новичка выглядят подозрительно."""
+    reasons = []
+    if username_looks_like_name(user.username):
+        reasons.append(f"ник @{user.username} похож на «имя_фамилия» латиницей")
+    elif NAME_CHECK_RUSSIAN_TRANSLIT and username_looks_like_ru_name(
+        user.username
+    ):
+        reasons.append(
+            f"ник @{user.username} похож на русские имя и отчество/фамилию, "
+            "записанные латиницей"
+        )
+    if display_name_looks_like_name(user.full_name):
+        reasons.append(
+            f"имя «{user.full_name}» похоже на английские имя и фамилию"
+        )
+    if (
+        NAME_CHECK_NO_USERNAME
+        and not user.username
+        and cyrillic_two_word_name(user.full_name)
+    ):
+        reasons.append(
+            f"у аккаунта нет ника, а имя «{user.full_name}» записано "
+            "как «Имя Фамилия»"
+        )
+    return reasons
+
+
+def name_check_level(user):
+    """None / 'warn' / 'mute' / 'ban' по правилам проверки ника и имени."""
+    reasons = name_check_reasons(user)
+    if not reasons:
+        return None, reasons
+    username_flag = bool(user.username) and (
+        username_looks_like_name(user.username)
+        or (
+            NAME_CHECK_RUSSIAN_TRANSLIT
+            and username_looks_like_ru_name(user.username)
+        )
+    )
+    display_flag = (
+        display_name_looks_like_name(user.full_name)
+        or cyrillic_two_word_name(user.full_name)
+    )
+    if username_flag and display_flag:
+        return "ban", reasons
+    if not user.username and display_flag:
+        return "mute", reasons
+    return "warn", reasons
+
+
+def main_admin_mentions(chat_id):
+    """Теги главных админов: основной + все с рангом 1 в этом чате."""
+    ids = []
+    if MAIN_ADMIN_ID:
+        ids.append(MAIN_ADMIN_ID)
+    with sqlite3.connect(DB) as con:
+        rows = con.execute(
+            "SELECT user_id FROM ranks WHERE chat_id=? AND rank=1", (chat_id,)
+        ).fetchall()
+    for (uid,) in rows:
+        if uid not in ids:
+            ids.append(uid)
+    return " ".join(
+        f'<a href="tg://user?id={uid}">Главный админ</a>' for uid in ids
+    )
+
+
+def name_check_report(user):
+    """Уровень, оценка 0–100 и список признаков для карточки со шкалой."""
+    level, reasons = name_check_level(user)
+    username_flag = bool(user.username) and (
+        username_looks_like_name(user.username)
+        or (
+            NAME_CHECK_RUSSIAN_TRANSLIT
+            and username_looks_like_ru_name(user.username)
+        )
+    )
+    display_flag = (
+        display_name_looks_like_name(user.full_name)
+        or cyrillic_two_word_name(user.full_name)
+    )
+    signals = []
+    if not user.username:
+        signals.append(("bad", "нет ника"))
+    elif username_flag:
+        signals.append(("bad", "ник похож на имя и фамилию"))
+    else:
+        signals.append(("ok", "ник не похож на имя и фамилию"))
+    if display_flag:
+        signals.append(("bad", "имя похоже на «Имя Фамилия»"))
+    else:
+        signals.append(("ok", "имя не похоже на «Имя Фамилия»"))
+
+    if level == "ban":
+        score = 90
+    elif level == "mute":
+        score = 65
+    elif level == "warn":
+        score = 45 if username_flag else 35
+    else:
+        score = 15 if not user.username else 5
+    return level, reasons, score, signals
+
+
+_LEVEL_STYLE = {
+    "ban": ("БАН", (226, 66, 66)),
+    "mute": ("МУТ БЕЗ СРОКА", (240, 130, 50)),
+    "warn": ("ПРЕДУПРЕЖДЕНИЕ", (235, 195, 50)),
+    None: ("ПРОВЕРКА ПРОЙДЕНА", (70, 190, 110)),
+}
+
+
+def _card_font(size, bold=False):
+    from PIL import ImageFont
+    names = (
+        ["arialbd.ttf", "segoeuib.ttf", "DejaVuSans-Bold.ttf",
+         "/system/fonts/Roboto-Bold.ttf", "/system/fonts/DroidSans-Bold.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+        if bold else
+        ["arial.ttf", "segoeui.ttf", "DejaVuSans.ttf",
+         "/system/fonts/Roboto-Regular.ttf", "/system/fonts/DroidSans.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+    )
+    try:
+        import matplotlib
+        base = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
+        names.append(os.path.join(
+            base, "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+        ))
+    except Exception:
+        pass
+    for name in names:
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    raise RuntimeError("не найден шрифт с кириллицей")
+
+
+def make_name_check_card(user, level, score, signals):
+    """Картинка со шкалой подозрительности. Возвращает PNG-байты."""
+    from PIL import Image, ImageDraw
+    W, H = 900, 470
+    bg, panel, text, dim = (24, 31, 44), (33, 43, 60), (235, 240, 248), (150, 162, 182)
+    title, accent = _LEVEL_STYLE[level]
+
+    img = Image.new("RGB", (W, H), bg)
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((20, 20, W - 20, H - 20), 24, fill=panel)
+    d.rounded_rectangle((20, 20, 34, H - 20), 6, fill=accent)
+
+    f_title = _card_font(40, True)
+    f_name = _card_font(30, True)
+    f_small = _card_font(22)
+    f_big = _card_font(64, True)
+
+    d.text((62, 44), title, font=f_title, fill=accent)
+
+    name = display_user(user)
+    label = f"{name}   ·   ID {user.id}"
+    while d.textlength(label, font=f_name) > W - 124 and len(name) > 6:
+        name = name[:-2]
+        label = f"{name}…   ·   ID {user.id}"
+    d.text((62, 104), label, font=f_name, fill=text)
+
+    d.text((62, 160), "Шкала подозрительности", font=f_small, fill=dim)
+    pct = f"{score}%"
+    d.text((W - 62 - d.textlength(pct, font=f_big), 140), pct,
+           font=f_big, fill=accent)
+
+    # градиент: зелёный -> жёлтый -> красный
+    gx, gy, gw, gh = 62, 245, W - 124, 34
+    grad = Image.new("RGB", (gw, gh))
+    gd = ImageDraw.Draw(grad)
+    stops = [(70, 190, 110), (235, 195, 50), (226, 66, 66)]
+    for x in range(gw):
+        t = x / (gw - 1) * 2
+        k = min(int(t), 1)
+        f = t - k
+        c = tuple(int(stops[k][n] + (stops[k + 1][n] - stops[k][n]) * f)
+                  for n in range(3))
+        gd.line((x, 0, x, gh), fill=c)
+    mask = Image.new("L", (gw, gh), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, gw - 1, gh - 1), 17, fill=255)
+    img.paste(grad, (gx, gy), mask)
+
+    # маркер
+    mx = gx + int(gw * score / 100)
+    d.polygon([(mx - 12, gy - 18), (mx + 12, gy - 18), (mx, gy - 2)], fill=text)
+    d.rounded_rectangle((mx - 3, gy - 4, mx + 3, gy + gh + 4), 3, fill=text)
+    d.ellipse((mx - 11, gy + gh // 2 - 11, mx + 11, gy + gh // 2 + 11),
+              fill=text, outline=bg, width=4)
+
+    for txt, pos in (("низкая", 0.0), ("средняя", 0.5), ("высокая", 1.0)):
+        w = d.textlength(txt, font=f_small)
+        x = gx + gw * pos - (0 if pos == 0 else w if pos == 1 else w / 2)
+        d.text((x, gy + gh + 10), txt, font=f_small, fill=dim)
+
+    # признаки
+    y = 345
+    for kind, txt in signals:
+        col = (226, 66, 66) if kind == "bad" else (70, 190, 110)
+        d.ellipse((62, y + 8, 78, y + 24), fill=col)
+        d.text((92, y), txt, font=f_small, fill=text)
+        y += 36
+
+    d.text((W - 62 - d.textlength("TDS BOT", font=f_small), H - 62),
+           "TDS BOT", font=f_small, fill=dim)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+async def send_check_card(message, user, level, score, signals, caption):
+    """Карточка со шкалой + текст. Если картинку сделать не вышло — только текст."""
+    try:
+        png = await asyncio.to_thread(
+            make_name_check_card, user, level, score, signals
+        )
+        await message.answer_photo(
+            BufferedInputFile(png, filename="check.png"),
+            caption=caption, parse_mode="HTML"
+        )
+    except Exception as e:
+        print("Не удалось отправить карточку проверки:", e)
+        await message.answer(caption, parse_mode="HTML")
+
+
+async def handle_name_check(message, user):
+    chat_id = message.chat.id
+    level, reasons, score, signals = name_check_report(user)
+    name = html.escape(display_user(user))
+    full = html.escape(user.full_name)
+
+    if not level:
+        if NAME_CHECK_REPORT_OK:
+            await send_check_card(
+                message, user, None, score, signals,
+                f"✅ {name} (ID {user.id}): ник и имя в порядке — "
+                "проверка пройдена."
+            )
+        return
+    print(f"Проверка ника новичка {user.id}: {level}; {'; '.join(reasons)}")
+
+    if NAME_CHECK_PUNISH and level in ("mute", "ban"):
+        # Админов Telegram не наказываем.
+        try:
+            member = await message.bot.get_chat_member(chat_id, user.id)
+            if member.status in ("administrator", "creator"):
+                return
+        except Exception as e:
+            print("Не удалось проверить статус новичка:", e)
+        remember_user(user)  # чтобы работали «разбан @ник» / «размут @ник»
+        mentions = main_admin_mentions(chat_id)
+        try:
+            if level == "mute":
+                # без until_date — мут навсегда, пока не снимут вручную
+                await message.bot.restrict_chat_member(
+                    chat_id, user.id,
+                    permissions=ChatPermissions(can_send_messages=False)
+                )
+                caption = (
+                    f"🔇 {name} (ID {user.id}) получил мут без срока: "
+                    f"нет ника, а имя «{full}» похоже на «Имя Фамилия» — "
+                    "возможный бот.\n"
+                    f"{mentions}, проверьте аккаунт.\n\n"
+                    f"💡 Если это живой человек, снять мут: размут {user.id}"
+                )
+            else:
+                await message.bot.ban_chat_member(chat_id, user.id)
+                caption = (
+                    f"⛔ {name} (ID {user.id}) забанен: ник и имя «{full}» "
+                    "оба похожи на «Имя Фамилия» — возможный бот.\n"
+                    f"{mentions}, проверьте аккаунт.\n\n"
+                    f"💡 Если это живой человек, вернуть: разбан {user.id} "
+                    "(после разбана ему нужно зайти в чат заново по ссылке)."
+                )
+        except Exception as e:
+            print("Не удалось применить наказание за ник/имя:", e)
+            await message.answer(
+                f"⚠️ {name}: не удалось применить ограничение "
+                f"({html.escape(str(e))}). Проверьте, что у бота есть права "
+                "администратора (блокировка участников).",
+                parse_mode="HTML"
+            )
+            return
+        await send_check_card(message, user, level, score, signals, caption)
+        return
+
+    caption = (
+        f"⚠️ {name}: " + html.escape(" и ".join(reasons)) + ".\n"
+        "Так часто выглядят фейковые аккаунты и боты, но это "
+        "может быть и обычный человек — администраторам стоит "
+        "присмотреться."
+    )
+    await send_check_card(message, user, level, score, signals, caption)
+
+
 @dp.message(F.new_chat_members)
 async def on_new_members(message: Message):
-    """Проверяем новичков на скам. Это сообщение дальше не обрабатывается."""
+    """Проверяем новичков: ник/имя и скам. Дальше сообщение не обрабатывается."""
     if message.chat.type not in ("group", "supergroup"):
-        return
-    if not CHATCRAWLER_API_KEY:
         return
     chat_id = message.chat.id
     for user in message.new_chat_members:
-        if user.is_bot or get_rank(chat_id, user.id) != 0:
+        name = display_user(user)
+        if user.is_bot:
             continue
+        if get_rank(chat_id, user.id) != 0:
+            if CHATCRAWLER_API_KEY:
+                print(f"Проверка новичка {user.id}: пропущен (есть ранг)")
+                if ANTISCAM_REPORT_ALL:
+                    await message.answer(
+                        f"ℹ️ {name}: из администрации, проверка не нужна."
+                    )
+            continue
+
+        # Проверка ника и имени (работает и без ключа ChatCrawler).
+        if NAME_CHECK_ENABLED:
+            await handle_name_check(message, user)
+
+        if not CHATCRAWLER_API_KEY:
+            continue
+
         result = await check_chatcrawler(user.id)
         if not result:
+            reason = LAST_ANTISCAM_ERROR or "нет данных"
+            print(f"Проверка новичка {user.id}: не удалось ({reason})")
+            if ANTISCAM_REPORT_ALL:
+                await message.answer(f"ℹ️ {name}: проверить не удалось ({reason}).")
             continue
+
         is_scam = bool(result.get("is_scam"))
         is_fake = bool(result.get("is_fake"))
+        print(f"Проверка новичка {user.id}: скам={is_scam}, фейк={is_fake}")
         if not (is_scam or is_fake):
+            if ANTISCAM_REPORT_ALL:
+                await message.answer(f"✅ {name}: проверка на скам пройдена.")
             continue
-        name = display_user(user)
+
         labels = " и ".join(
             label for label, flag in (("скам", is_scam), ("фейк", is_fake)) if flag
         )
@@ -1314,6 +1809,14 @@ async def moderation(message: Message):
             await send_profile(message, member.user)
         return
 
+    # Статус бота — только для администрации.
+    if lower == "статус":
+        if get_rank(chat_id, user_id) == 0:
+            return
+        checks = await run_selfcheck(message.bot, probe_antiscam=False)
+        await message.answer(build_status_text(False, checks, show_next=False))
+        return
+
     # Ручная проверка на скам — только для администрации.
     is_check = (
         (lower == "проверить" and message.reply_to_message)
@@ -1337,9 +1840,10 @@ async def moderation(message: Message):
             return
         result = await check_chatcrawler(target_id)
         if not result:
+            reason = f" ({LAST_ANTISCAM_ERROR})" if LAST_ANTISCAM_ERROR else ""
             await message.answer(
-                "Не удалось получить данные: аккаунта нет в базе "
-                "или сервис недоступен."
+                f"Не удалось получить данные{reason}. "
+                "Возможно, аккаунта нет в базе."
             )
             return
         await message.answer(format_scam_report(target_id, result))
@@ -1655,15 +2159,29 @@ async def moderation(message: Message):
             await message.answer(f"Ошибка: {e}")
 
     elif command == "размут":
-        target = await get_target(message)
-        if not target:
-            return
+        if message.reply_to_message:
+            target = await get_target(message)
+            if not target:
+                return
+            target_id = target.id
+            label = display_user(target)
+        else:
+            target_id = find_user_id(args.split()[0]) if args else None
+            label = None
+            if not target_id:
+                await message.answer(
+                    "Ответь командой на сообщение пользователя или укажи "
+                    "его ID / @username: размут 123456789"
+                )
+                return
         try:
-            member = await message.bot.get_chat_member(chat_id, target.id)
+            member = await message.bot.get_chat_member(chat_id, target_id)
+            if not label:
+                label = display_user(member.user)
             if member.status != "restricted" or getattr(
                 member, "can_send_messages", True
             ):
-                await message.answer(f"{display_user(target)} не замучен.")
+                await message.answer(f"{label} не замучен.")
                 return
             # Возвращаем права, которые в этой группе стоят по умолчанию.
             chat = await message.bot.get_chat(chat_id)
@@ -1682,9 +2200,9 @@ async def moderation(message: Message):
                     can_add_web_page_previews=True
                 )
             await message.bot.restrict_chat_member(
-                chat_id, target.id, permissions=permissions
+                chat_id, target_id, permissions=permissions
             )
-            await message.answer(f"🔊 Мут снят с {display_user(target)}.")
+            await message.answer(f"🔊 Мут снят с {label}.")
         except Exception as e:
             await message.answer(f"Ошибка: {e}")
 
@@ -1739,17 +2257,153 @@ async def moderation(message: Message):
             await message.answer(f"Ошибка: {e}")
 
 
-async def notify_known_chats(bot: Bot, text: str):
+def hours_text(n):
+    n = int(n)
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} час"
+    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return f"{n} часа"
+    return f"{n} часов"
+
+
+def uptime_text():
+    secs = int((datetime.now(timezone.utc) - START_TIME).total_seconds())
+    hours, rest = divmod(secs, 3600)
+    minutes = rest // 60
+    return f"{hours} ч {minutes} мин" if hours else f"{minutes} мин"
+
+
+def check_database():
+    try:
+        with sqlite3.connect(DB) as con:
+            have = {row[0] for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )}
+        missing = [t for t in REQUIRED_TABLES if t not in have]
+        return (not missing), ", ".join(missing)
+    except Exception as e:
+        return False, type(e).__name__
+
+
+async def check_antiscam_health():
+    """Лёгкая проверка ключа сервиса, без проверки конкретного человека."""
+    if not CHATCRAWLER_API_KEY:
+        set_antiscam_health("off")
+        return
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"{CHATCRAWLER_URL}/me",
+                headers={"Authorization": f"Bearer {CHATCRAWLER_API_KEY}"},
+                timeout=aiohttp.ClientTimeout(total=15)
+            ) as response:
+                if response.status == 200:
+                    # Ключ принят, но это ещё не значит, что проверки людей разрешены.
+                    if ANTISCAM_HEALTH["status"] != "ok":
+                        set_antiscam_health("key_ok")
+                else:
+                    set_antiscam_health("fail", f"код {response.status}")
+    except Exception as e:
+        set_antiscam_health("fail", type(e).__name__)
+
+
+async def run_selfcheck(bot, probe_antiscam=True):
+    checks = {}
+    try:
+        await bot.get_me()
+        checks["telegram"] = (True, "")
+    except Exception as e:
+        checks["telegram"] = (False, type(e).__name__)
+    checks["db"] = check_database()
+    if probe_antiscam:
+        await check_antiscam_health()
+    elif not CHATCRAWLER_API_KEY:
+        set_antiscam_health("off")
+    return checks
+
+
+def antiscam_line():
+    status, detail = ANTISCAM_HEALTH["status"], ANTISCAM_HEALTH["detail"]
+    if status == "ok":
+        return "Проверка на скам: работает ✅"
+    if status == "key_ok":
+        return "Проверка на скам: ключ принят ✅ (проверок пока не было)"
+    if status == "fail":
+        return f"Проверка на скам: не работает ⚠️ ({detail})"
+    if status == "off":
+        return "Проверка на скам: выключена"
+    return "Проверка на скам: ещё не проверялась"
+
+
+def build_status_text(startup, checks, show_next=True):
+    tg_ok, tg_detail = checks["telegram"]
+    db_ok, db_detail = checks["db"]
+    title = (
+        "🟢 TDS Bot активен!" if tg_ok and db_ok
+        else "🟡 TDS Bot запущен, но есть ошибки"
+    )
+    lines = [title, f"Версия: {BOT_VERSION}"]
+    if startup:
+        lines += [
+            "",
+            "Проверка при запуске:",
+            "• Telegram: " + ("ок ✅" if tg_ok else f"ошибка ⚠️ ({tg_detail})"),
+            "• База данных: " + ("ок ✅" if db_ok else f"ошибка ⚠️ ({db_detail})"),
+            "• " + antiscam_line(),
+        ]
+    else:
+        lines.append(f"Работает: {uptime_text()}")
+        lines.append(antiscam_line())
+        if not db_ok:
+            lines.append(f"База данных: ошибка ⚠️ ({db_detail})")
+    if show_next:
+        lines += [
+            "",
+            f"Следующее сообщение — через {hours_text(STATUS_INTERVAL_HOURS)}. "
+            "Если его не будет, значит бот отключён.",
+        ]
+    return "\n".join(lines)
+
+
+async def notify_known_chats(bot: Bot, text: str, replace_previous=False):
     with sqlite3.connect(DB) as con:
         chat_ids = [row[0] for row in con.execute(
             "SELECT chat_id FROM known_chats"
         ).fetchall()]
+        old = dict(con.execute(
+            "SELECT chat_id, message_id FROM status_messages"
+        ).fetchall())
 
     for chat_id in chat_ids:
+        if replace_previous and chat_id in old:
+            try:
+                await bot.delete_message(chat_id, old[chat_id])
+            except Exception:
+                pass  # сообщение могли удалить вручную или оно слишком старое
         try:
-            await bot.send_message(chat_id, text)
+            sent = await bot.send_message(chat_id, text)
+            if replace_previous:
+                with sqlite3.connect(DB) as con:
+                    con.execute(
+                        "INSERT OR REPLACE INTO status_messages "
+                        "(chat_id, message_id) VALUES (?, ?)",
+                        (chat_id, sent.message_id)
+                    )
         except Exception as e:
             print(f"Не удалось отправить статус в чат {chat_id}: {e}")
+
+
+async def status_loop(bot: Bot):
+    """Каждые N часов сообщает во все чаты, что бот жив."""
+    while True:
+        await asyncio.sleep(STATUS_INTERVAL_HOURS * 3600)
+        try:
+            checks = await run_selfcheck(bot, probe_antiscam=False)
+            await notify_known_chats(
+                bot, build_status_text(False, checks), STATUS_DELETE_PREVIOUS
+            )
+        except Exception as e:
+            print(f"Ошибка периодического статуса: {e}")
 
 
 async def main():
@@ -1760,16 +2414,28 @@ async def main():
     init_db()
     bot = Bot(token=TOKEN)
     await bot.delete_webhook(drop_pending_updates=True)
-    await notify_known_chats(bot, "🟢 TDS Bot активен!")
-    print("TDS Bot запущен!")
+
+    checks = await run_selfcheck(bot)
+    print(f"TDS Bot {BOT_VERSION} запущен.")
+    print("Telegram:", "ок" if checks["telegram"][0] else checks["telegram"][1])
+    print("База данных:", "ок" if checks["db"][0] else checks["db"][1])
+    print(antiscam_line())
+    await notify_known_chats(
+        bot, build_status_text(True, checks), STATUS_DELETE_PREVIOUS
+    )
+
+    status_task = asyncio.create_task(status_loop(bot))
     try:
         await dp.start_polling(
-    bot,
-    allowed_updates=dp.resolve_used_update_types()
-)
+            bot,
+            allowed_updates=dp.resolve_used_update_types()
+        )
     finally:
         # Срабатывает при штатной остановке, например Ctrl+C.
-        await notify_known_chats(bot, "🔴 TDS Bot неактивен!")
+        status_task.cancel()
+        await notify_known_chats(
+            bot, "🔴 TDS Bot неактивен!", STATUS_DELETE_PREVIOUS
+        )
         await bot.session.close()
 
 
