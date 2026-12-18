@@ -1,6 +1,7 @@
 import asyncio
 import html
 import io
+import aiohttp
 import os
 import sqlite3
 import re
@@ -11,6 +12,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    ChatMemberUpdated,
     ChatPermissions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -22,6 +24,13 @@ TOKEN = os.getenv("BOT_TOKEN")
 if not TOKEN:
     raise RuntimeError("Укажи токен бота в переменной окружения BOT_TOKEN.")
 MAIN_ADMIN_ID = 5887489602
+
+CHATCRAWLER_API_KEY = os.getenv("CHATCRAWLER_API_KEY")
+CHATCRAWLER_URL = "https://chatcrawler.app/api/v2"
+ANTISCAM_CACHE_DAYS = 30
+# True — автоматически банить новичка, помеченного как скам.
+# False — только предупредить чат (безопаснее).
+ANTISCAM_AUTO_BAN = False
 
 dp = Dispatcher()
 DB = "goldbot.db"
@@ -44,6 +53,7 @@ HELP_TEXT = (
     "кто админ — список администрации\n"
     "кто я — карточка профиля (кто ты — ответом, кто @username — по нику)\n"
     "топ дня / топ недели / топ месяца / топ года / топ вся — рейтинг сообщений\n"
+    "проверить — проверка участника на скам (ответом, «проверить @username» или «проверить ID»)\n"
     "выдать ранг [название] — выдать ранг (ответом)\n"
     "снять ранг — снять ранг (ответом)\n"
     "снять полномочия — снять свои полномочия (главный админ: «снять полномочия @username» или ответом — у другого)\n\n"
@@ -98,22 +108,80 @@ def clean_phrase(value):
     return " ".join(value.casefold().split())
 
 
+ZERO_WIDTH = re.compile("[\u00ad\u200b-\u200f\u2060\ufeff]")
+# «Мягкие» замены: эль = ель, ё = е, й = и и т.д.
+CANON_MAP = str.maketrans(
+    {"э": "е", "ё": "е", "й": "и", "ы": "и", "ь": "", "ъ": ""}
+)
+# Английские буквы, похожие на русские: «гoлдaa» с латинскими o и a
+HOMOGLYPHS = str.maketrans(
+    {"a": "а", "c": "с", "e": "е", "o": "о", "p": "р",
+     "x": "х", "y": "у", "k": "к", "0": "о"}
+)
+TRANSLIT_DIGRAPHS = [
+    ("shch", "щ"), ("sch", "щ"), ("zh", "ж"), ("kh", "х"), ("ts", "ц"),
+    ("ch", "ч"), ("sh", "ш"), ("yo", "ё"), ("yu", "ю"), ("ya", "я"),
+    ("ye", "е"), ("ph", "ф"),
+]
+TRANSLIT_SINGLE = {
+    "a": "а", "b": "б", "c": "к", "d": "д", "e": "е", "f": "ф", "g": "г",
+    "h": "х", "i": "и", "j": "й", "k": "к", "l": "л", "m": "м", "n": "н",
+    "o": "о", "p": "п", "q": "к", "r": "р", "s": "с", "t": "т", "u": "у",
+    "v": "в", "w": "в", "x": "кс", "y": "и", "z": "з",
+    "0": "о", "4": "ч",
+}
+
+
+def canon(value):
+    return ZERO_WIDTH.sub("", value.casefold()).translate(CANON_MAP)
+
+
+def latin_to_cyrillic(value):
+    """Транслит: «koch bratan» -> «коч братан»."""
+    value = value.casefold()
+    result = []
+    i = 0
+    while i < len(value):
+        for lat, cyr in TRANSLIT_DIGRAPHS:
+            if value.startswith(lat, i):
+                result.append(cyr)
+                i += len(lat)
+                break
+        else:
+            ch = value[i]
+            if ch == "c" and value[i + 1:i + 2] in ("e", "i", "y"):
+                result.append("ц")
+            else:
+                result.append(TRANSLIT_SINGLE.get(ch, ch))
+            i += 1
+    return "".join(result)
+
+
 def find_trigger(chat_id, message_text):
-    text = message_text.casefold()
+    text = ZERO_WIDTH.sub("", message_text.casefold())
+    plain = canon(text)
+    lookalike = canon(text.translate(HOMOGLYPHS))
+    translit = canon(latin_to_cyrillic(text))
     for phrase, punishment in get_triggers(chat_id):
-        words = re.findall(r"\w+", phrase.casefold())
+        words = re.findall(r"\w+", canon(phrase))
         if not words:
             continue
         # Слово должно стоять отдельно: «бан» не сработает на «банк».
         # Между словами фразы допускаются пробелы и знаки препинания.
-        pattern = (
+        pattern = re.compile(
             r"(?<!\w)"
             + r"[\W_]*".join(re.escape(w) for w in words)
             + r"(?!\w)"
         )
-        if re.search(pattern, text):
+        variants = [plain, lookalike]
+        # Транслит — только для длинных фраз, чтобы английское «ban»
+        # не срабатывало на русский триггер «бан».
+        if sum(len(w) for w in words) >= 5:
+            variants.append(translit)
+        if any(pattern.search(v) for v in variants):
             return phrase, punishment
     return None
+
 
 DEFAULT_WARN_DAYS = 7
 MAX_WARNS = 4
@@ -184,6 +252,18 @@ def init_db():
             )
         """)
         con.execute("""
+            CREATE TABLE IF NOT EXISTS antiscam_checks (
+                user_id INTEGER PRIMARY KEY,
+                known INTEGER,
+                reg_year INTEGER,
+                reg_month INTEGER,
+                confidence INTEGER,
+                is_scam INTEGER,
+                is_fake INTEGER,
+                checked_at TEXT
+            )
+        """)
+        con.execute("""
             CREATE TABLE IF NOT EXISTS triggers (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id INTEGER NOT NULL,
@@ -201,6 +281,12 @@ def init_db():
             CREATE TABLE IF NOT EXISTS usernames (
                 username TEXT PRIMARY KEY,
                 user_id INTEGER
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS user_names (
+                user_id INTEGER PRIMARY KEY,
+                name TEXT
             )
         """)
         con.execute("""
@@ -239,6 +325,77 @@ def init_db():
                         "DELETE FROM triggers WHERE id=?", (trigger_id,)
                     )
 
+
+async def check_chatcrawler(user_id):
+    if not CHATCRAWLER_API_KEY:
+        return None
+
+    now = datetime.now(timezone.utc)
+
+    with sqlite3.connect(DB) as con:
+        row = con.execute("""
+            SELECT known, reg_year, reg_month, confidence,
+                   is_scam, is_fake, checked_at
+            FROM antiscam_checks
+            WHERE user_id=?
+        """, (user_id,)).fetchone()
+
+        if row:
+            try:
+                checked_at = datetime.fromisoformat(row[6])
+                if now - checked_at < timedelta(days=ANTISCAM_CACHE_DAYS):
+                    return {
+                        "known": bool(row[0]),
+                        "registered_estimate": {
+                            "year": row[1],
+                            "month": row[2],
+                            "confidence": row[3]
+                        },
+                        "is_scam": bool(row[4]),
+                        "is_fake": bool(row[5])
+                    }
+            except (ValueError, TypeError):
+                pass
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{CHATCRAWLER_URL}/authors/check",
+                headers={"Authorization": f"Bearer {CHATCRAWLER_API_KEY}"},
+                json={"ids": [user_id], "activity": False},
+                timeout=aiohttp.ClientTimeout(total=15)
+            ) as response:
+                if response.status != 200:
+                    return None
+                result = await response.json()
+
+        accounts = result.get("data", {}).get("accounts", [])
+        if not accounts:
+            return None
+
+        account = accounts[0]
+        estimate = account.get("registered_estimate") or {}
+
+        with sqlite3.connect(DB) as con:
+            con.execute("""
+                INSERT OR REPLACE INTO antiscam_checks
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                user_id,
+                int(bool(account.get("known"))),
+                estimate.get("year"),
+                estimate.get("month"),
+                estimate.get("confidence"),
+                int(bool(account.get("is_scam"))),
+                int(bool(account.get("is_fake"))),
+                now.isoformat()
+            ))
+
+        return account
+
+    except Exception as e:
+        print(f"ChatCrawler error: {e}")
+        return None
 
 def get_rank(chat_id, user_id):
     if user_id == MAIN_ADMIN_ID and MAIN_ADMIN_ID != 0:
@@ -557,6 +714,38 @@ def record_activity(chat_id, user_id, when=None):
         """, (chat_id, user_id, day))
 
 
+SERVICE_TYPES = {
+    "new_chat_members", "left_chat_member", "new_chat_title",
+    "new_chat_photo", "delete_chat_photo", "group_chat_created",
+    "supergroup_chat_created", "migrate_to_chat_id",
+    "migrate_from_chat_id", "pinned_message", "forum_topic_created",
+    "forum_topic_edited", "forum_topic_closed", "forum_topic_reopened",
+    "general_forum_topic_hidden", "general_forum_topic_unhidden",
+    "video_chat_started", "video_chat_ended", "video_chat_scheduled",
+    "video_chat_participants_invited", "message_auto_delete_timer_changed",
+    "write_access_allowed",
+}
+
+
+def is_service_message(message):
+    ctype = getattr(message.content_type, "value", message.content_type)
+    return str(ctype) in SERVICE_TYPES
+
+
+def remember_user(user):
+    with sqlite3.connect(DB) as con:
+        con.execute(
+            "INSERT OR REPLACE INTO user_names (user_id, name) VALUES (?, ?)",
+            (user.id, user.full_name)
+        )
+        if user.username:
+            con.execute(
+                "INSERT OR REPLACE INTO usernames (username, user_id) "
+                "VALUES (?, ?)",
+                (user.username.lower(), user.id)
+            )
+
+
 def get_activity_top(chat_id, period):
     """Топ сообщений в чате. all_time намеренно не имеет нижней даты."""
     today = datetime.now(LOCAL_TZ).date()
@@ -591,7 +780,20 @@ def get_activity_top(chat_id, period):
             tuple(user_id for user_id, _ in rows)
         ).fetchall()) if rows else {}
 
-    return [(user_id, count, usernames.get(user_id)) for user_id, count in rows]
+    names = {}
+    if rows:
+        with sqlite3.connect(DB) as con:
+            names = dict(con.execute(
+                "SELECT user_id, name FROM user_names WHERE user_id IN ("
+                + ",".join("?" for _ in rows) + ")",
+                tuple(user_id for user_id, _ in rows)
+            ).fetchall())
+
+    def shown(user_id):
+        # Имя без «@», чтобы топ не пинговал участников.
+        return names.get(user_id) or usernames.get(user_id)
+
+    return [(user_id, count, shown(user_id)) for user_id, count in rows]
 
 
 def format_activity_top(chat_id, period):
@@ -606,7 +808,7 @@ def format_activity_top(chat_id, period):
     medals = ["🥇", "🥈", "🥉"]
     lines = []
     for i, (user_id, count, username) in enumerate(rows, 1):
-        name = f"@{username}" if username else f"ID {user_id}"
+        name = username or f"ID {user_id}"
         medal = medals[i-1] if i <= 3 else f"{i}."
         lines.append(f"{medal} {name} — {count:,} сообщ.")
     return f"🏆 ТОП {titles[period]}\n\n" + "\n".join(lines)
@@ -972,9 +1174,60 @@ async def menu_callback(call: CallbackQuery):
     await call.answer()
 
 
+def format_scam_report(user_id, result):
+    estimate = result.get("registered_estimate") or {}
+    lines = [f"🔎 Проверка аккаунта {user_id}"]
+    lines.append("В базе: " + ("да" if result.get("known") else "нет"))
+    if estimate.get("year"):
+        try:
+            month = f"{int(estimate['month']):02d}." if estimate.get("month") else ""
+        except (TypeError, ValueError):
+            month = ""
+        lines.append(f"Примерная регистрация: {month}{estimate['year']}")
+    lines.append("Скам: " + ("да ⚠️" if result.get("is_scam") else "нет"))
+    lines.append("Фейк: " + ("да ⚠️" if result.get("is_fake") else "нет"))
+    return "\n".join(lines)
+
+
+@dp.message(F.new_chat_members)
+async def on_new_members(message: Message):
+    """Проверяем новичков на скам. Это сообщение дальше не обрабатывается."""
+    if message.chat.type not in ("group", "supergroup"):
+        return
+    if not CHATCRAWLER_API_KEY:
+        return
+    chat_id = message.chat.id
+    for user in message.new_chat_members:
+        if user.is_bot or get_rank(chat_id, user.id) != 0:
+            continue
+        result = await check_chatcrawler(user.id)
+        if not result:
+            continue
+        is_scam = bool(result.get("is_scam"))
+        is_fake = bool(result.get("is_fake"))
+        if not (is_scam or is_fake):
+            continue
+        name = display_user(user)
+        labels = " и ".join(
+            label for label, flag in (("скам", is_scam), ("фейк", is_fake)) if flag
+        )
+        if is_scam and ANTISCAM_AUTO_BAN:
+            try:
+                await message.bot.ban_chat_member(chat_id, user.id)
+                await message.answer(
+                    f"🚨 {name} отмечен как {labels} и был забанен."
+                )
+                continue
+            except Exception as e:
+                print(f"Не удалось забанить скамера {user.id}: {e}")
+        await message.answer(
+            f"🚨 Внимание: {name} отмечен как {labels}. "
+            "Администраторам стоит проверить аккаунт."
+        )
+
+
 @dp.edited_message()
 async def edited_moderation(message: Message):
-    # Отредактированное сообщение тоже проверяем на триггеры.
     if not message.from_user or message.from_user.is_bot:
         return
     if message.chat.type not in ("group", "supergroup"):
@@ -992,7 +1245,9 @@ async def moderation(message: Message):
         return
     if message.chat.type not in ("group", "supergroup"):
         return
-    record_activity(message.chat.id, message.from_user.id, message.date)
+    if not is_service_message(message):
+        record_activity(message.chat.id, message.from_user.id, message.date)
+        remember_user(message.from_user)
     raw = message.text or message.caption  # подпись к фото/видео тоже проверяем
     if not raw:
         return
@@ -1057,6 +1312,37 @@ async def moderation(message: Message):
             await message.answer("Не нашёл такого пользователя в чате.")
         else:
             await send_profile(message, member.user)
+        return
+
+    # Ручная проверка на скам — только для администрации.
+    is_check = (
+        (lower == "проверить" and message.reply_to_message)
+        or lower.startswith("проверить @")
+        or re.fullmatch(r"проверить \d+", lower)
+    )
+    if is_check:
+        if get_rank(chat_id, user_id) == 0:
+            return
+        if not CHATCRAWLER_API_KEY:
+            await message.answer(
+                "Проверка на скам сейчас не настроена."
+            )
+            return
+        if message.reply_to_message and message.reply_to_message.from_user:
+            target_id = message.reply_to_message.from_user.id
+        else:
+            target_id = find_user_id(text.split(maxsplit=1)[1])
+        if not target_id:
+            await message.answer("Не нашёл такого пользователя.")
+            return
+        result = await check_chatcrawler(target_id)
+        if not result:
+            await message.answer(
+                "Не удалось получить данные: аккаунта нет в базе "
+                "или сервис недоступен."
+            )
+            return
+        await message.answer(format_scam_report(target_id, result))
         return
 
     # Справка доступна главному админу и админу.
@@ -1477,7 +1763,10 @@ async def main():
     await notify_known_chats(bot, "🟢 TDS Bot активен!")
     print("TDS Bot запущен!")
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(
+    bot,
+    allowed_updates=dp.resolve_used_update_types()
+)
     finally:
         # Срабатывает при штатной остановке, например Ctrl+C.
         await notify_known_chats(bot, "🔴 TDS Bot неактивен!")
