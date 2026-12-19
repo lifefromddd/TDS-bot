@@ -2407,15 +2407,15 @@ async def moderation(message: Message):
         db_ok, db_detail = check_database()
         if db_ok:
             await message.answer(
-                f"🟢 TDS Bot активен!\\n"
-                f"Версия: {BOT_VERSION}\\n"
-                f"Работает: {uptime_text()}\\n"
+                f"🟢 TDS Bot активен!\n"
+                f"Версия: {BOT_VERSION}\n"
+                f"Работает: {uptime_text()}\n"
                 "База данных: доступна ✅"
             )
         else:
             await message.answer(
-                f"🟡 TDS Bot отвечает, но есть проблема.\\n"
-                f"Версия: {BOT_VERSION}\\n"
+                f"🟡 TDS Bot отвечает, но есть проблема.\n"
+                f"Версия: {BOT_VERSION}\n"
                 f"База данных: ошибка ⚠️ ({db_detail})"
             )
         return
