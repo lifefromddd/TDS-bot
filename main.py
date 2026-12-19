@@ -147,13 +147,27 @@ def ensure_trigger_defaults(chat_id):
             )
 
 
+_TRIGGERS_CACHE = {}
+_TRIGGERS_CACHE_TTL = 60
+
+
 def get_triggers(chat_id):
+    now = time.monotonic()
+    hit = _TRIGGERS_CACHE.get(chat_id)
+    if hit and now - hit[0] < _TRIGGERS_CACHE_TTL:
+        return hit[1]
     with db() as con:
-        return con.execute(
+        rows = con.execute(
             "SELECT phrase, punishment FROM triggers "
             "WHERE chat_id=? ORDER BY phrase",
             (chat_id,)
         ).fetchall()
+    _TRIGGERS_CACHE[chat_id] = (now, rows)
+    return rows
+
+
+def invalidate_triggers(chat_id):
+    _TRIGGERS_CACHE.pop(chat_id, None)
 
 
 def clean_phrase(value):
@@ -424,15 +438,30 @@ def init_db():
                     )
 
 
+_RANK_CACHE = {}
+_RANK_CACHE_TTL = 30
+
+
 def get_rank(chat_id, user_id):
     if user_id == MAIN_ADMIN_ID and MAIN_ADMIN_ID != 0:
         return 1
+    key = (chat_id, user_id)
+    now = time.monotonic()
+    hit = _RANK_CACHE.get(key)
+    if hit and now - hit[0] < _RANK_CACHE_TTL:
+        return hit[1]
     with db() as con:
         row = con.execute("""
             SELECT rank FROM ranks
             WHERE chat_id=? AND user_id=?
         """, (chat_id, user_id)).fetchone()
-    return row[0] if row else 0
+    rank = row[0] if row else 0
+    _RANK_CACHE[key] = (now, rank)
+    return rank
+
+
+def invalidate_rank(chat_id, user_id):
+    _RANK_CACHE.pop((chat_id, user_id), None)
 
 
 def set_rank(chat_id, user_id, rank):
@@ -443,6 +472,7 @@ def set_rank(chat_id, user_id, rank):
             ON CONFLICT(chat_id, user_id)
             DO UPDATE SET rank=excluded.rank
         """, (chat_id, user_id, rank))
+    invalidate_rank(chat_id, user_id)
 
 
 def remove_rank(chat_id, user_id):
@@ -453,6 +483,7 @@ def remove_rank(chat_id, user_id):
             DELETE FROM ranks
             WHERE chat_id=? AND user_id=?
         """, (chat_id, user_id))
+    invalidate_rank(chat_id, user_id)
     return True
 
 
@@ -462,6 +493,8 @@ def clear_all_ranks(chat_id):
             "SELECT user_id FROM ranks WHERE chat_id=?", (chat_id,)
         ).fetchall()
         con.execute("DELETE FROM ranks WHERE chat_id=?", (chat_id,))
+    for row in rows:
+        invalidate_rank(chat_id, row[0])
     return [row[0] for row in rows]
 
 
@@ -592,7 +625,7 @@ async def issue_warn(bot, chat_id, user_id, reason,
 
 
 _MEMBER_CACHE = {}
-MEMBER_CACHE_TTL = 20  # секунд
+MEMBER_CACHE_TTL = 60  # секунд
 
 
 async def get_member_cached(bot, chat_id, user_id):
@@ -970,17 +1003,17 @@ def citizen_text(then):
     return f"{days} дн."
 
 
-def _premium_art(fig, ax, ax_cards, bars, has_avatar, initial):
-    """Золотое оформление карточки Telegram Premium: фон, свечение, корона, значок,
-    иконки, искры. Возвращает слой `front` и преобразование в координаты фигуры."""
+def _premium_art(fig, ax, ax_cards, bars, has_avatar, initial,
+                 av=(0.085, 0.905, 0.065, 0.07)):
+    """Золотое оформление карточки Telegram Premium."""
     import numpy as np
     from matplotlib.colors import LinearSegmentedColormap
-    from matplotlib.patches import Ellipse, FancyBboxPatch, Polygon
+    from matplotlib.patches import Ellipse, FancyBboxPatch, Polygon, PathPatch, Rectangle
+    from matplotlib.path import Path
 
     gold, gold_hi, gold_lo, dark = "#f7b733", "#ffe27a", "#f0a010", "#1b1331"
-    ar = fig.get_figwidth() / fig.get_figheight()  # нужно, чтобы углы были круглыми
+    ar = fig.get_figwidth() / fig.get_figheight()
 
-    # фон с мягким фиолетовым свечением сверху
     yy, xx = np.mgrid[0:1:240j, 0:1:320j]
     d = np.sqrt(((xx - 0.62) / 0.9) ** 2 + ((yy - 1.0) / 0.9) ** 2)
     t = np.clip(1 - d, 0, 1) ** 1.6
@@ -995,7 +1028,7 @@ def _premium_art(fig, ax, ax_cards, bars, has_avatar, initial):
     front.patch.set_alpha(0)
 
     def glow_box(axis, x, y, w, h, rs, fill, lw=1.6, aspect=ar):
-        for k, al in ((9, 0.05), (6, 0.08), (3.5, 0.14)):
+        for k, al in ((16, 0.05), (10, 0.08), (5, 0.15)):
             axis.add_patch(FancyBboxPatch(
                 (x, y), w, h, boxstyle=f"round,pad=0,rounding_size={rs}",
                 mutation_aspect=aspect, facecolor="none", edgecolor=gold,
@@ -1019,21 +1052,37 @@ def _premium_art(fig, ax, ax_cards, bars, has_avatar, initial):
                (x - sx, y), (x - sx * .22, y + sy * .22)]
         front.add_patch(Polygon(pts, closed=True, facecolor=gold_hi, edgecolor="none", alpha=al))
 
-    # панель под графиком (в одну линию с нижними карточками)
-    glow_box(back, 0.03, 0.262, 0.945, 0.628, 0.03, "#150f27")
-    # значок Premium
+    glow_box(back, 0.03, 0.262, 0.945, 0.603, 0.03, "#150f27")
     glow_box(front, 0.765, 0.93, 0.205, 0.05, 0.02, "#1a1230", lw=1.8)
 
     for x, y, sz in ((0.045, 0.905, 0.008), (0.5, 0.248, 0.005),
                      (0.95, 0.225, 0.006), (0.905, 0.905, 0.005), (0.64, 0.945, 0.004)):
         sparkle(x, y, sz)
 
-    # силуэт бумажного самолётика Telegram
-    back.add_patch(Polygon(
-        [(0.62, 0.935), (0.74, 0.99), (0.70, 0.865), (0.672, 0.90), (0.65, 0.885)],
-        closed=True, facecolor="#4b3a86", edgecolor="none", alpha=0.55))
+    # самолётик Telegram — нормальный силуэт, левее плашки Premium
+    plane_verts = [
+        (0.0, 0.55), (1.0, 1.0), (0.78, 0.0),
+        (0.52, 0.30), (0.40, 0.10), (0.30, 0.40), (0.0, 0.55),
+    ]
+    plane_codes = [Path.MOVETO, Path.LINETO, Path.LINETO, Path.LINETO,
+                   Path.LINETO, Path.LINETO, Path.CLOSEPOLY]
+    px, py, pw, ph = 0.60, 0.86, 0.10, 0.11
+    verts = [(px + x * pw, py + y * ph) for x, y in plane_verts]
+    back.add_patch(PathPatch(Path(verts, plane_codes),
+                             facecolor="#5a46b0", edgecolor="none", alpha=0.35))
 
-    # градиентные золотые столбцы
+    if has_avatar:
+        for lw, al in ((16, 0.05), (10, 0.09), (5, 0.16)):
+            back.add_patch(Ellipse((av[0] + av[2] / 2, av[1] + av[3] / 2), av[2], av[3],
+                                   facecolor="none", edgecolor=gold, linewidth=lw, alpha=al))
+
+    for rect in bars:
+        if rect.get_height() > 0:
+            for lw, al in ((12, 0.04), (7, 0.07), (3, 0.12)):
+                ax.add_patch(Rectangle((rect.get_x(), 0), rect.get_width(), rect.get_height(),
+                                       facecolor="none", edgecolor=gold_hi, linewidth=lw,
+                                       alpha=al, zorder=2))
+
     cmap = LinearSegmentedColormap.from_list("gold", [gold_lo, gold_hi])
     ramp = np.linspace(0, 1, 128).reshape(-1, 1)
     for rect in bars:
@@ -1050,23 +1099,18 @@ def _premium_art(fig, ax, ax_cards, bars, has_avatar, initial):
         rect.set_linewidth(0.8)
         rect.set_zorder(4)
 
-    # аватарка-заглушка (если фото профиля нет): золотое кольцо и первая буква
     if not has_avatar:
-        front.add_patch(Ellipse((0.1175, 0.94), 0.0513, 0.07, facecolor="#2a1d4a",
+        acx, acy = av[0] + av[2] / 2, av[1] + av[3] / 2
+        front.add_patch(Ellipse((acx, acy), av[2], av[3], facecolor="#2a1d4a",
                                 edgecolor=gold, linewidth=3.2))
-        front.text(0.1175, 0.94, (initial or "?")[:1].upper(), color=gold_hi, fontsize=20,
-                   fontweight="bold", ha="center", va="center")
+        front.text(acx, acy, (initial or "?").upper()[:1], color=gold_hi,
+                   fontsize=20, fontweight="bold", ha="center", va="center")
 
-    # иконка-столбики перед «АКТИВНОСТЬ ЗА 365 ДНЕЙ»
-    for i, hh in enumerate((0.010, 0.017, 0.024)):
-        rrect(0.1655 + i * 0.0065, 0.9065, 0.0045, hh, gold, r=0.001)
-
-    # иконки нижних карточек (позиции карточек: x = i * 0.345 в осях карточек)
+    # иконки нижних карточек
     def card_fig(xa, ya):
         return 0.03 + 0.945 * xa, 0.035 + 0.2 * ya
 
     wx, wy = 0.36 / fig.get_figwidth(), 0.36 / fig.get_figheight()
-    # 1) пузырь сообщения
     ix, iy = card_fig(0.03, 0.57)
     rrect(ix, iy + 0.22 * wy, wx, 0.78 * wy, gold, r=0.006)
     front.add_patch(Polygon([(ix + .18 * wx, iy + .3 * wy), (ix + .12 * wx, iy),
@@ -1074,7 +1118,7 @@ def _premium_art(fig, ax, ax_cards, bars, has_avatar, initial):
                             facecolor=gold, edgecolor="none"))
     for k in (0.27, 0.5, 0.73):
         dot(ix + k * wx, iy + 0.61 * wy, 0.045 * wx, dark)
-    # 2) календарь
+
     ix, iy = card_fig(0.345 + 0.03, 0.57)
     rrect(ix, iy, wx, 0.86 * wy, gold, r=0.005)
     rrect(ix + 0.1 * wx, iy + 0.12 * wy, 0.8 * wx, 0.5 * wy, dark, r=0.002)
@@ -1084,23 +1128,30 @@ def _premium_art(fig, ax, ax_cards, bars, has_avatar, initial):
                   0.12 * wx, 0.1 * wy, gold, r=0.001)
     for k in (0.28, 0.62):
         rrect(ix + k * wx, iy + 0.78 * wy, 0.1 * wx, 0.22 * wy, gold_hi, r=0.002)
-    # 3) часы
+
     ix, iy = card_fig(0.69 + 0.03, 0.57)
     cx, cy = ix + wx / 2, iy + wy / 2
     front.add_patch(Ellipse((cx, cy), wx * 0.92, wx * 0.92 * ar, facecolor="none",
                             edgecolor=gold, linewidth=2.6))
-    front.plot([cx, cx], [cy, cy + 0.12 / fig.get_figheight()], color=gold, linewidth=2.2,
-               solid_capstyle="round")
-    front.plot([cx, cx + 0.09 / fig.get_figwidth()], [cy, cy], color=gold, linewidth=2.2,
-               solid_capstyle="round")
+    front.plot([cx, cx], [cy, cy + 0.12 / fig.get_figheight()], color=gold,
+               linewidth=2.2, solid_capstyle="round")
+    front.plot([cx, cx + 0.09 / fig.get_figwidth()], [cy, cy], color=gold,
+               linewidth=2.2, solid_capstyle="round")
 
     return front, fig.transFigure.inverted()
 
 
-def _draw_crown(axis, x, y, w, h, color="#ffd24a"):
+def _draw_crown(axis, x, y, w, h, color="#ffd24a", angle=0, fig=None):
     from matplotlib.patches import Polygon
     pts = [(x, y), (x + w, y), (x + w * 1.0, y + h * .75), (x + w * .75, y + h * .42),
            (x + w * .5, y + h), (x + w * .25, y + h * .42), (x, y + h * .75)]
+    if angle and fig is not None:
+        import math
+        fw, fh = fig.get_figwidth(), fig.get_figheight()
+        cx, cy = x + w / 2, y + h / 2
+        ca, sa = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        pts = [(cx + ((px - cx) * fw * ca - (py - cy) * fh * sa) / fw,
+                cy + ((px - cx) * fw * sa + (py - cy) * fh * ca) / fh) for px, py in pts]
     axis.add_patch(Polygon(pts, closed=True, facecolor=color, edgecolor="#b8780a", linewidth=0.8))
 
 
@@ -1139,16 +1190,16 @@ def make_activity_chart(daily, user_name="Пользователь", username=No
     average = total_365 / 365
     busiest_index = max(range(12), key=lambda i: values[i])
     busiest = month_names[months[busiest_index].month - 1] if total_365 else "—"
+
     bg, panel, fg, muted, blue = "#0b111c", "#172337", "#e8eef8", "#9baec8", "#3196f5"
     bar_edge, grid, card_edge = "#55adff", "#29384c", "#1d2b40"
-    if premium:  # у владельцев Telegram Premium карточка в золотых тонах
+    if premium:
         bg, panel, muted, blue = "#120d1f", "#241a3a", "#b7a9d6", "#f7b733"
         bar_edge, grid, card_edge = "#ffd978", "#3a2d57", "#f7b733"
         panel = "#1b1331"
 
     fig = plt.figure(figsize=(11.7, 8.6), dpi=CARD_DPI, facecolor=bg)
-    # свои рамки: график и три карточки выровнены по одной ширине
-    ax = fig.add_axes([0.112, 0.31, 0.853, 0.545] if premium else [0.105, 0.31, 0.86, 0.545])
+    ax = fig.add_axes([0.112, 0.31, 0.853, 0.52] if premium else [0.105, 0.31, 0.86, 0.545])
     ax.set_facecolor(bg)
     bars = ax.bar(range(12), values, width=0.72, color=blue, edgecolor=bar_edge, linewidth=0.6)
     ax.set_xticks(range(12))
@@ -1163,13 +1214,12 @@ def make_activity_chart(daily, user_name="Пользователь", username=No
     ax.set_xlim(-0.6, 11.6)
     for i, value in enumerate(values):
         ax.text(i, value + max(0.04, max(values) * 0.025), str(value),
-                ha="center", va="bottom", color=fg, fontsize=10)
+                ha="center", va="bottom", color=fg, fontsize=11 if premium else 10,
+                fontweight="bold" if premium else "normal")
 
-    title = f"{user_name}"
-    if username:
-        title += f"  ·  @{username}"
-    title_x = 0.165 if premium else 0.085
+    # --- Аватарка ---
     has_avatar = False
+    avatar_x, avatar_y, avatar_w, avatar_h = 0.085, 0.905, 0.065, 0.07
     if avatar_bytes:
         try:
             from PIL import Image, ImageDraw
@@ -1181,32 +1231,58 @@ def make_activity_chart(daily, user_name="Пользователь", username=No
             mask = Image.new("L", (160, 160), 0)
             ImageDraw.Draw(mask).ellipse((0, 0, 159, 159), fill=255)
             avatar.putalpha(mask)
-            if premium:  # золотое кольцо вокруг аватарки
+            if premium:
                 ImageDraw.Draw(avatar).ellipse(
                     (0, 0, 159, 159), outline=(247, 183, 51, 255), width=9
                 )
-            avatar_ax = fig.add_axes([0.085, 0.905 if premium else 0.91, 0.065, 0.07])
+            avatar_ax = fig.add_axes([avatar_x, avatar_y, avatar_w, avatar_h])
             avatar_ax.imshow(avatar)
             avatar_ax.axis("off")
-            title_x = 0.165
+            avatar_ax.set_zorder(15)
+            avatar_ax.patch.set_alpha(0)
             has_avatar = True
+        except Exception as e:
+            print("Не удалось нарисовать аватарку:", e)
+
+    # --- Заголовок: ник · @username ---
+    title_x = avatar_x + avatar_w + 0.025 if has_avatar else (0.165 if premium else 0.085)
+    title_y = 0.955
+    if username:
+        try:
+            from matplotlib.offsetbox import AnchoredOffsetbox, TextArea, HPacker
+            name_ta = TextArea(user_name, textprops=dict(color=fg, fontsize=19, fontweight="bold"))
+            sep_ta = TextArea("  ·  ", textprops=dict(color=muted, fontsize=19))
+            user_ta = TextArea(f"@{username}", textprops=dict(color=muted, fontsize=17))
+            box = HPacker(children=[name_ta, sep_ta, user_ta], align="baseline", pad=0, sep=0)
+            anchored = AnchoredOffsetbox(
+                loc="upper left", child=box, pad=0, frameon=False,
+                bbox_to_anchor=(title_x, title_y), bbox_transform=fig.transFigure
+            )
+            fig.add_artist(anchored)
         except Exception:
-            pass
-    fig.text(title_x, 0.955, title, color=fg, fontsize=19, fontweight="bold", ha="left")
+            fig.text(title_x, title_y, f"{user_name}  ·  @{username}", color=fg,
+                     fontsize=19, fontweight="bold", ha="left")
+    else:
+        fig.text(title_x, title_y, user_name, color=fg, fontsize=19,
+                 fontweight="bold", ha="left")
+
     if premium:
         fig.text(0.8675, 0.955, "★  TELEGRAM PREMIUM", color="#ffd978", fontsize=12,
                  fontweight="bold", ha="center", va="center", zorder=30)
-    fig.text(title_x + (0.028 if premium else 0), 0.91,
+    fig.text(title_x, 0.905,
              f"АКТИВНОСТЬ ЗА 365 ДНЕЙ  •  {total_365:,} СООБЩЕНИЙ".replace(",", " "),
              color=muted, fontsize=11, ha="left")
 
+    # --- Нижние карточки ---
     cards = [
         ("СРЕДНЕЕ ЗА ДЕНЬ", f"{average:.2f}".replace(".", ","), "сообщений"),
-        ("САМЫЙ АКТИВНЫЙ МЕСЯЦ", busiest, ""),
+        ("САМЫЙ АКТИВНЫЙ МЕСЯЦ", busiest,
+         f"{max(values):,} сообщений".replace(",", " ") if total_365 else ""),
         ("ВСЕГО СООБЩЕНИЙ", f"{sum(daily.values()):,}".replace(",", " "), "за всё время"),
     ]
     ax_cards = fig.add_axes([0.03, 0.035, 0.945, 0.2])
     ax_cards.set_axis_off()
+    value_texts = []
     for i, (label, value, suffix) in enumerate(cards):
         x, width, off = i * 0.345, 0.31, 0.03
         rect = FancyBboxPatch((x, 0.03), width, 0.94,
@@ -1214,15 +1290,23 @@ def make_activity_chart(daily, user_name="Пользователь", username=No
                               mutation_aspect=ax_cards.bbox.width / ax_cards.bbox.height,
                               transform=ax_cards.transAxes, facecolor=panel,
                               edgecolor=card_edge, linewidth=1.8 if premium else 0.9)
-        label_x = x + (0.095 if premium else off)  # у Premium слева иконка
+        label_x = x + (0.095 if premium else off)
+        if premium:
+            for glw, gal in ((9, 0.05), (6, 0.08), (3.5, 0.14)):
+                ax_cards.add_patch(FancyBboxPatch(
+                    (x, 0.03), width, 0.94, boxstyle="round,pad=0,rounding_size=0.022",
+                    mutation_aspect=ax_cards.bbox.width / ax_cards.bbox.height,
+                    transform=ax_cards.transAxes, facecolor="none",
+                    edgecolor="#f7b733", linewidth=glw, alpha=gal, clip_on=False))
         ax_cards.add_patch(rect)
-        ax_cards.text(label_x, 0.69, label, transform=ax_cards.transAxes,
+        ax_cards.text(label_x, 0.705 if premium else 0.72, label, transform=ax_cards.transAxes,
                       color=muted, fontsize=9, va="center")
-        ax_cards.text(x + off, 0.36, value, transform=ax_cards.transAxes,
-                      color=blue, fontsize=24 if premium else 21,
-                      fontweight="bold", va="center")
+        value_texts.append(ax_cards.text(
+            x + off, 0.34, value, transform=ax_cards.transAxes,
+            color=blue, fontsize=24 if premium else 21,
+            fontweight="bold", va="baseline"))
         if suffix:
-            ax_cards.text(x + off, 0.13, suffix, transform=ax_cards.transAxes,
+            ax_cards.text(x + off, 0.12, suffix, transform=ax_cards.transAxes,
                           color=fg, fontsize=9, va="center")
 
     if premium:
@@ -1230,18 +1314,37 @@ def make_activity_chart(daily, user_name="Пользователь", username=No
             ax.patch.set_alpha(0)
             ax_cards.patch.set_alpha(0)
             initial = (user_name or "?").strip()[:1]
-            front, inv = _premium_art(fig, ax, ax_cards, list(bars), has_avatar, initial)
-            # корона на аватарке и рядом с самым активным месяцем
-            _draw_crown(front, 0.082, 0.965, 0.03, 0.03)
+            front, inv = _premium_art(
+                fig, ax, ax_cards, list(bars), has_avatar, initial,
+                av=(avatar_x, avatar_y, avatar_w, avatar_h))
+            # Корона точно над центром аватарки
+            crown_w, crown_h = 0.030, 0.034
+            crown_x = avatar_x + avatar_w / 2 - crown_w / 2
+            crown_y = avatar_y + avatar_h - 0.018
+            _draw_crown(front, crown_x, crown_y, crown_w, crown_h, angle=0, fig=fig)
+            # Корона справа от значения «самый активный месяц»
             if total_365:
-                _draw_crown(front, 0.03 + 0.945 * (0.345 + 0.03) + 0.07, 0.093, 0.022, 0.026)
+                from matplotlib.patches import Polygon
+                x = 1 * 0.345
+                cx = x + 0.03 + 0.085
+                cw, ch = 0.024, 0.11
+                cy = 0.34 - ch * 0.5
+                pts = [(cx, cy), (cx + cw, cy),
+                       (cx + cw, cy + ch * 0.75), (cx + cw * 0.75, cy + ch * 0.42),
+                       (cx + cw * 0.5, cy + ch), (cx + cw * 0.25, cy + ch * 0.42),
+                       (cx, cy + ch * 0.75)]
+                ax_cards.add_patch(Polygon(
+                    pts, closed=True, facecolor="#ffd24a",
+                    edgecolor="#b8780a", linewidth=0.8,
+                    transform=ax_cards.transAxes
+                ))
         except Exception as e:
             print("Не удалось нарисовать Premium-оформление:", e)
+
     buf = io.BytesIO()
     fig.savefig(buf, format="png", facecolor=bg, pil_kwargs={"compress_level": 1})
     plt.close(fig)
     return buf.getvalue()
-
 
 # ---------- «топ»: окончания и варианты ----------
 TOP_PERIODS = {
@@ -1420,9 +1523,9 @@ def build_profile_text(chat_id, user, tg_status, stats):
 
 _CARD_CACHE = {}
 CARD_DPI = 100  # меньше — быстрее рисуется и грузится (на телефоне заметно)
-CARD_CACHE_TTL = 120  # секунд: цифры на картинке отстают максимум на 2 минуты
+CARD_CACHE_TTL = 300  # секунд: цифры на картинке отстают максимум на 2 минуты
 _AVATAR_CACHE = {}
-AVATAR_CACHE_TTL = 900
+AVATAR_CACHE_TTL = 3600
 
 
 async def get_avatar_cached(bot, user_id):
@@ -1473,10 +1576,7 @@ async def send_profile(message: Message, user):
     premium = bool(getattr(user, "is_premium", False)) or bool(_force_premium)
 
     # Готовая картинка: если у человека ничего не изменилось, берём из памяти.
-    card_key = (
-        user.id, premium, user.full_name, user.username,
-        datetime.now(LOCAL_TZ).date(),
-    )
+    card_key = (user.id, premium, user.full_name, user.username)
     cached = _CARD_CACHE.get(card_key)
     card_fresh = bool(cached and time.monotonic() - cached[0] < CARD_CACHE_TTL)
 
@@ -2498,6 +2598,7 @@ async def moderation(message: Message):
                     "INSERT INTO triggers (chat_id, phrase, punishment) VALUES (?, ?, ?)",
                     (chat_id, phrase, punishment)
                 )
+            invalidate_triggers(chat_id)
             await message.answer(f"✅ Триггер «{phrase}» добавлен. Наказание: {punishment}.")
         except sqlite3.IntegrityError:
             await message.answer("Такой триггер уже есть в списке.")
@@ -2516,6 +2617,7 @@ async def moderation(message: Message):
                 "DELETE FROM triggers WHERE chat_id=? AND phrase=?",
                 (chat_id, phrase)
             )
+        invalidate_triggers(chat_id)
         if cur.rowcount:
             await message.answer(f"✅ Триггер «{phrase}» удалён.")
         else:
@@ -2963,7 +3065,7 @@ async def keepalive_loop(bot: Bot):
     """Лёгкий запрос раз в 45 секунд держит соединение с Telegram «тёплым»,
     чтобы первая команда после паузы не ждала нового подключения."""
     while True:
-        await asyncio.sleep(45)
+        await asyncio.sleep(60)
         try:
             await bot.get_me()
         except Exception:
