@@ -9,6 +9,7 @@ from functools import lru_cache
 from datetime import date, datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BufferedInputFile,
@@ -27,7 +28,7 @@ if not TOKEN:
 MAIN_ADMIN_ID = 5887489602
 
 # Версия бота (показывается в статусных сообщениях).
-BOT_VERSION = "1.2"
+BOT_VERSION = "1.3"
 # Как часто бот пишет «я активен».
 STATUS_INTERVAL_HOURS = 2
 # True — новое статусное сообщение заменяет предыдущее (в чате не копится мусор).
@@ -1145,7 +1146,7 @@ def make_activity_chart(daily, user_name="Пользователь", username=No
         bar_edge, grid, card_edge = "#ffd978", "#3a2d57", "#f7b733"
         panel = "#1b1331"
 
-    fig = plt.figure(figsize=(11.7, 8.6), dpi=120, facecolor=bg)
+    fig = plt.figure(figsize=(11.7, 8.6), dpi=CARD_DPI, facecolor=bg)
     # свои рамки: график и три карточки выровнены по одной ширине
     ax = fig.add_axes([0.112, 0.31, 0.853, 0.545] if premium else [0.105, 0.31, 0.86, 0.545])
     ax.set_facecolor(bg)
@@ -1418,6 +1419,7 @@ def build_profile_text(chat_id, user, tg_status, stats):
 
 
 _CARD_CACHE = {}
+CARD_DPI = 100  # меньше — быстрее рисуется и грузится (на телефоне заметно)
 CARD_CACHE_TTL = 120  # секунд: цифры на картинке отстают максимум на 2 минуты
 _AVATAR_CACHE = {}
 AVATAR_CACHE_TTL = 900
@@ -1445,27 +1447,26 @@ async def get_avatar_cached(bot, user_id):
     return avatar_bytes
 
 
-async def send_profile(message: Message, user):
-    chat_id = message.chat.id
+async def _member_status(bot, chat_id, user):
+    """Статус человека в чате: member / left / kicked / ... или None."""
     try:
-        member = await get_member_cached(message.bot, chat_id, user.id)
+        member = await get_member_cached(bot, chat_id, user.id)
         tg_status = member.status
         # Ограниченный участник, который уже вышел, тоже «нет в чате».
         if tg_status == "restricted" and getattr(member, "is_member", True) is False:
             tg_status = "left"
+        return tg_status
     except Exception as e:
         err = str(e).lower()
         # Telegram не находит человека среди участников — значит, его нет в чате.
         if "user not found" in err or "participant_id_invalid" in err:
-            tg_status = "left"
-        else:
-            tg_status = None
+            return "left"
+        return None
 
-    stats = get_user_stats(chat_id, user.id)
-    text = build_profile_text(chat_id, user, tg_status, stats)
 
-    # Текст профиля будет подписью к фотографии — одним сообщением.
-    daily = stats["daily"] if stats else {}
+async def send_profile(message: Message, user):
+    chat_id = message.chat.id
+    bot = message.bot
 
     # ВРЕМЕННО: премиум-карточка для проверки (только владелец бота).
     _force_premium = message.from_user and message.from_user.id == MAIN_ADMIN_ID
@@ -1477,10 +1478,25 @@ async def send_profile(message: Message, user):
         datetime.now(LOCAL_TZ).date(),
     )
     cached = _CARD_CACHE.get(card_key)
-    if cached and time.monotonic() - cached[0] < CARD_CACHE_TTL:
+    card_fresh = bool(cached and time.monotonic() - cached[0] < CARD_CACHE_TTL)
+
+    # Статус в чате и аватарка — два независимых запроса к Telegram:
+    # делаем их одновременно, а не по очереди.
+    if card_fresh:
+        tg_status, avatar_bytes = await _member_status(bot, chat_id, user), None
+    else:
+        tg_status, avatar_bytes = await asyncio.gather(
+            _member_status(bot, chat_id, user),
+            get_avatar_cached(bot, user.id),
+        )
+
+    stats = get_user_stats(chat_id, user.id)
+    text = build_profile_text(chat_id, user, tg_status, stats)
+    daily = stats["daily"] if stats else {}
+
+    if card_fresh:
         png = cached[1]
     else:
-        avatar_bytes = await get_avatar_cached(message.bot, user.id)
         png = await asyncio.to_thread(
             make_activity_chart, daily, user.full_name, user.username,
             avatar_bytes, premium
@@ -2943,6 +2959,17 @@ async def status_loop(bot: Bot):
             print(f"Ошибка периодического статуса: {e}")
 
 
+async def keepalive_loop(bot: Bot):
+    """Лёгкий запрос раз в 45 секунд держит соединение с Telegram «тёплым»,
+    чтобы первая команда после паузы не ждала нового подключения."""
+    while True:
+        await asyncio.sleep(45)
+        try:
+            await bot.get_me()
+        except Exception:
+            pass  # сеть моргнула — aiogram сам переподключится
+
+
 def _warm_up_cards():
     """Первая картинка в процессе всегда медленная (импорт matplotlib, шрифты).
     Рисуем пробные карточки заранее, пока бот ещё стартует."""
@@ -2959,19 +2986,38 @@ async def main():
     if MAIN_ADMIN_ID == 0:
         raise RuntimeError("Сначала укажи свой Telegram ID в MAIN_ADMIN_ID.")
     init_db()
-    bot = Bot(token=TOKEN)
-    await bot.delete_webhook(drop_pending_updates=True)
+    session = AiohttpSession()
+    try:
+        # Держим соединение с Telegram открытым дольше (по умолчанию 15 с):
+        # иначе после паузы каждый ответ платит за новое TLS-соединение.
+        session._connector_init["keepalive_timeout"] = 120
+    except Exception as e:
+        print("Не удалось настроить keep-alive:", e)
+    bot = Bot(token=TOKEN, session=session)
+
+    # На телефоне сеть при запуске бывает нестабильной — пробуем несколько раз.
+    for attempt in range(1, 11):
+        try:
+            await bot.delete_webhook(drop_pending_updates=True)
+            break
+        except Exception as e:
+            print(f"Нет связи с Telegram (попытка {attempt}/10): {e}")
+            if attempt == 10:
+                raise
+            await asyncio.sleep(3)
 
     checks = await run_selfcheck(bot)
     print(f"TDS Bot {BOT_VERSION} запущен.")
     print("Telegram:", "ок" if checks["telegram"][0] else checks["telegram"][1])
     print("База данных:", "ок" if checks["db"][0] else checks["db"][1])
-    await notify_known_chats(
+    # Рассылка «я активен» идёт в фоне: бот начинает отвечать сразу,
+    # а не после обхода всех чатов.
+    notify_task = asyncio.create_task(notify_known_chats(
         bot, build_status_text(True, checks), STATUS_DELETE_PREVIOUS
-    )
-
+    ))
     warm_task = asyncio.create_task(asyncio.to_thread(_warm_up_cards))
     status_task = asyncio.create_task(status_loop(bot))
+    ping_task = asyncio.create_task(keepalive_loop(bot))
     try:
         await dp.start_polling(
             bot,
@@ -2980,7 +3026,9 @@ async def main():
     finally:
         # Срабатывает при штатной остановке, например Ctrl+C.
         status_task.cancel()
+        ping_task.cancel()
         warm_task.cancel()
+        notify_task.cancel()
         db_checkpoint()
         await notify_known_chats(
             bot, "🔴 TDS Bot неактивен!", STATUS_DELETE_PREVIOUS
