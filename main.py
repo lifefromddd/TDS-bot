@@ -17,6 +17,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
     ReplyKeyboardRemove,
+    User,
 )
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -38,7 +39,7 @@ ANTISCAM_REPORT_ALL = True
 LAST_ANTISCAM_ERROR = ""  # причина последней неудачной проверки
 
 # Версия бота (показывается в статусных сообщениях).
-BOT_VERSION = "1.1"
+BOT_VERSION = "1.2"
 # Как часто бот пишет «я активен».
 STATUS_INTERVAL_HOURS = 2
 # True — новое статусное сообщение заменяет предыдущее (в чате не копится мусор).
@@ -48,6 +49,7 @@ REQUIRED_TABLES = (
     "warns", "ranks", "known_chats", "triggers", "trigger_chats",
     "usernames", "user_names", "user_stats", "daily_activity",
     "antiscam_checks", "status_messages",
+    "user_profiles", "user_awards", "name_whitelist",
 )
 # True — автоматически банить новичка, помеченного как скам.
 # False — только предупредить чат (безопаснее).
@@ -60,7 +62,7 @@ DB = "goldbot.db"
 LOCAL_TZ = timezone(timedelta(hours=3))
 
 HELP_TEXT = (
-    "📜 КОМАНДЫ TDS BOT\n\n"
+    f"📜 КОМАНДЫ TDS BOT {BOT_VERSION}\n\n"
     "⚠️ НАКАЗАНИЯ:\n"
     "варн — выдать предупреждение (ответом на сообщение)\n"
     "варны — посмотреть свои варны или варны участника (ответом)\n"
@@ -73,9 +75,16 @@ HELP_TEXT = (
     "мой ранг — посмотреть свой ранг\n"
     "кто админ — список администрации\n"
     "кто я — карточка профиля (кто ты — ответом, кто @username — по нику)\n"
-    "топ дня / топ недели / топ месяца / топ года / топ вся — рейтинг сообщений\n"
-    "проверить — проверка участника на скам (ответом, «проверить @username» или «проверить ID»)\n"
+    "топ дня / топ недели / топ месяца / топ года / топ вся — рейтинг сообщений "
+    "(работают и «топ день», «топ неделя», «топ месяц», «топ год»)\n"
+    "описание текст — добавить описание в свой профиль («-описание» — убрать)\n"
+    "награды — показать свои награды (ответом — награды участника)\n"
+    "наградить название — выдать награду (ответом; главный админ и админ)\n"
+    "снять награду [номер/все] — забрать награду (ответом; главный админ и админ)\n"
+    "доверять / не доверять — исключение из проверки ника и имени (ответом, @username или ID; главный админ и админ)\n"
+    "проверить — проверка ника/имени и скама (ответом, «проверить @username» или «проверить ID»)\n"
     "статус — версия бота и проверка его работы\n"
+    "бот — проверить, активен ли бот\n"
     "выдать ранг [название] — выдать ранг (ответом)\n"
     "снять ранг — снять ранг (ответом)\n"
     "снять полномочия — снять свои полномочия (главный админ: «снять полномочия @username» или ответом — у другого)\n\n"
@@ -334,6 +343,31 @@ def init_db():
                 day TEXT,
                 count INTEGER DEFAULT 0,
                 PRIMARY KEY (chat_id, user_id, day)
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS user_profiles (
+                chat_id INTEGER,
+                user_id INTEGER,
+                about TEXT,
+                PRIMARY KEY (chat_id, user_id)
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS user_awards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
+                user_id INTEGER,
+                title TEXT,
+                given_by INTEGER,
+                created_at TEXT
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS name_whitelist (
+                chat_id INTEGER,
+                user_id INTEGER,
+                PRIMARY KEY (chat_id, user_id)
             )
         """)
         # Старые триггеры приводим к нижнему регистру (SQLite NOCASE
@@ -841,7 +875,7 @@ def get_activity_top(chat_id, period):
         # Имя без «@», чтобы топ не пинговал участников.
         return names.get(user_id) or usernames.get(user_id)
 
-    return [(user_id, count, shown(user_id)) for user_id, count in rows]
+    return [(user_id, count, shown(user_id), usernames.get(user_id)) for user_id, count in rows]
 
 
 def format_activity_top(chat_id, period):
@@ -855,10 +889,16 @@ def format_activity_top(chat_id, period):
         return f"🏆 ТОП {titles[period]}\n\nПока сообщений нет."
     medals = ["🥇", "🥈", "🥉"]
     lines = []
-    for i, (user_id, count, username) in enumerate(rows, 1):
-        name = username or f"ID {user_id}"
+    for i, (user_id, count, shown_name, username) in enumerate(rows, 1):
+        name = html.escape(shown_name or f"ID {user_id}")
+        # Ник кликабельный: по нажатию открывается профиль/личка человека.
+        # По @нику ссылка не пингует участника; без ника остаётся ссылка по ID.
+        if username:
+            link = f"https://t.me/{html.escape(username)}"
+        else:
+            link = f"tg://user?id={user_id}"
         medal = medals[i-1] if i <= 3 else f"{i}."
-        lines.append(f"{medal} {name} — {count:,} сообщ.")
+        lines.append(f'{medal} <a href="{link}">{name}</a> — {count:,} сообщ.')
     return f"🏆 ТОП {titles[period]}\n\n" + "\n".join(lines)
 
 
@@ -927,7 +967,141 @@ def citizen_text(then):
     return f"{days} дн."
 
 
-def make_activity_chart(daily, user_name="Пользователь", username=None, avatar_bytes=None):
+def _premium_art(fig, ax, ax_cards, bars, has_avatar, initial):
+    """Золотое оформление карточки Telegram Premium: фон, свечение, корона, значок,
+    иконки, искры. Возвращает слой `front` и преобразование в координаты фигуры."""
+    import numpy as np
+    from matplotlib.colors import LinearSegmentedColormap
+    from matplotlib.patches import Ellipse, FancyBboxPatch, Polygon
+
+    gold, gold_hi, gold_lo, dark = "#f7b733", "#ffe27a", "#f0a010", "#1b1331"
+    ar = fig.get_figwidth() / fig.get_figheight()  # нужно, чтобы углы были круглыми
+
+    # фон с мягким фиолетовым свечением сверху
+    yy, xx = np.mgrid[0:1:240j, 0:1:320j]
+    d = np.sqrt(((xx - 0.62) / 0.9) ** 2 + ((yy - 1.0) / 0.9) ** 2)
+    t = np.clip(1 - d, 0, 1) ** 1.6
+    base, glow = np.array([0.043, 0.027, 0.09]), np.array([0.17, 0.10, 0.34])
+    img = base + (glow - base) * t[..., None]
+    back = fig.add_axes([0, 0, 1, 1], zorder=-5)
+    back.imshow(img, extent=(0, 1, 0, 1), origin="lower", aspect="auto")
+    back.set_xlim(0, 1); back.set_ylim(0, 1); back.axis("off")
+
+    front = fig.add_axes([0, 0, 1, 1], zorder=20)
+    front.set_xlim(0, 1); front.set_ylim(0, 1); front.axis("off")
+    front.patch.set_alpha(0)
+
+    def glow_box(axis, x, y, w, h, rs, fill, lw=1.6, aspect=ar):
+        for k, al in ((9, 0.05), (6, 0.08), (3.5, 0.14)):
+            axis.add_patch(FancyBboxPatch(
+                (x, y), w, h, boxstyle=f"round,pad=0,rounding_size={rs}",
+                mutation_aspect=aspect, facecolor="none", edgecolor=gold,
+                linewidth=k, alpha=al))
+        axis.add_patch(FancyBboxPatch(
+            (x, y), w, h, boxstyle=f"round,pad=0,rounding_size={rs}",
+            mutation_aspect=aspect, facecolor=fill, edgecolor=gold, linewidth=lw))
+
+    def rrect(x, y, w, h, fc, r=0.004, ec="none", lw=0):
+        front.add_patch(FancyBboxPatch(
+            (x, y), w, h, boxstyle=f"round,pad=0,rounding_size={r}",
+            mutation_aspect=ar, facecolor=fc, edgecolor=ec, linewidth=lw))
+
+    def dot(cx, cy, rx, fc):
+        front.add_patch(Ellipse((cx, cy), rx * 2, rx * 2 * ar, facecolor=fc, edgecolor="none"))
+
+    def sparkle(x, y, sz, al=0.9):
+        sx, sy = sz, sz * ar
+        pts = [(x, y + sy), (x + sx * .22, y + sy * .22), (x + sx, y),
+               (x + sx * .22, y - sy * .22), (x, y - sy), (x - sx * .22, y - sy * .22),
+               (x - sx, y), (x - sx * .22, y + sy * .22)]
+        front.add_patch(Polygon(pts, closed=True, facecolor=gold_hi, edgecolor="none", alpha=al))
+
+    # панель под графиком (в одну линию с нижними карточками)
+    glow_box(back, 0.03, 0.262, 0.945, 0.628, 0.03, "#150f27")
+    # значок Premium
+    glow_box(front, 0.765, 0.93, 0.205, 0.05, 0.02, "#1a1230", lw=1.8)
+
+    for x, y, sz in ((0.045, 0.905, 0.008), (0.5, 0.248, 0.005),
+                     (0.95, 0.225, 0.006), (0.905, 0.905, 0.005), (0.64, 0.945, 0.004)):
+        sparkle(x, y, sz)
+
+    # силуэт бумажного самолётика Telegram
+    back.add_patch(Polygon(
+        [(0.62, 0.935), (0.74, 0.99), (0.70, 0.865), (0.672, 0.90), (0.65, 0.885)],
+        closed=True, facecolor="#4b3a86", edgecolor="none", alpha=0.55))
+
+    # градиентные золотые столбцы
+    cmap = LinearSegmentedColormap.from_list("gold", [gold_lo, gold_hi])
+    ramp = np.linspace(0, 1, 128).reshape(-1, 1)
+    for rect in bars:
+        h = rect.get_height()
+        if h <= 0:
+            rect.set_visible(False)
+            continue
+        x0, w = rect.get_x(), rect.get_width()
+        im = ax.imshow(ramp, cmap=cmap, extent=(x0, x0 + w, 0, h), origin="lower",
+                       aspect="auto", zorder=3)
+        im.set_clip_path(rect)
+        rect.set_facecolor("none")
+        rect.set_edgecolor(gold_hi)
+        rect.set_linewidth(0.8)
+        rect.set_zorder(4)
+
+    # аватарка-заглушка (если фото профиля нет): золотое кольцо и первая буква
+    if not has_avatar:
+        front.add_patch(Ellipse((0.1175, 0.94), 0.0513, 0.07, facecolor="#2a1d4a",
+                                edgecolor=gold, linewidth=3.2))
+        front.text(0.1175, 0.94, (initial or "?")[:1].upper(), color=gold_hi, fontsize=20,
+                   fontweight="bold", ha="center", va="center")
+
+    # иконка-столбики перед «АКТИВНОСТЬ ЗА 365 ДНЕЙ»
+    for i, hh in enumerate((0.010, 0.017, 0.024)):
+        rrect(0.1655 + i * 0.0065, 0.9065, 0.0045, hh, gold, r=0.001)
+
+    # иконки нижних карточек (позиции карточек: x = i * 0.345 в осях карточек)
+    def card_fig(xa, ya):
+        return 0.03 + 0.945 * xa, 0.035 + 0.2 * ya
+
+    wx, wy = 0.36 / fig.get_figwidth(), 0.36 / fig.get_figheight()
+    # 1) пузырь сообщения
+    ix, iy = card_fig(0.03, 0.57)
+    rrect(ix, iy + 0.22 * wy, wx, 0.78 * wy, gold, r=0.006)
+    front.add_patch(Polygon([(ix + .18 * wx, iy + .3 * wy), (ix + .12 * wx, iy),
+                             (ix + .45 * wx, iy + .3 * wy)], closed=True,
+                            facecolor=gold, edgecolor="none"))
+    for k in (0.27, 0.5, 0.73):
+        dot(ix + k * wx, iy + 0.61 * wy, 0.045 * wx, dark)
+    # 2) календарь
+    ix, iy = card_fig(0.345 + 0.03, 0.57)
+    rrect(ix, iy, wx, 0.86 * wy, gold, r=0.005)
+    rrect(ix + 0.1 * wx, iy + 0.12 * wy, 0.8 * wx, 0.5 * wy, dark, r=0.002)
+    for col in range(4):
+        for row in range(2):
+            rrect(ix + (0.17 + col * 0.19) * wx, iy + (0.18 + row * 0.2) * wy,
+                  0.12 * wx, 0.1 * wy, gold, r=0.001)
+    for k in (0.28, 0.62):
+        rrect(ix + k * wx, iy + 0.78 * wy, 0.1 * wx, 0.22 * wy, gold_hi, r=0.002)
+    # 3) часы
+    ix, iy = card_fig(0.69 + 0.03, 0.57)
+    cx, cy = ix + wx / 2, iy + wy / 2
+    front.add_patch(Ellipse((cx, cy), wx * 0.92, wx * 0.92 * ar, facecolor="none",
+                            edgecolor=gold, linewidth=2.6))
+    front.plot([cx, cx], [cy, cy + 0.12 / fig.get_figheight()], color=gold, linewidth=2.2,
+               solid_capstyle="round")
+    front.plot([cx, cx + 0.09 / fig.get_figwidth()], [cy, cy], color=gold, linewidth=2.2,
+               solid_capstyle="round")
+
+    return front, fig.transFigure.inverted()
+
+
+def _draw_crown(axis, x, y, w, h, color="#ffd24a"):
+    from matplotlib.patches import Polygon
+    pts = [(x, y), (x + w, y), (x + w * 1.0, y + h * .75), (x + w * .75, y + h * .42),
+           (x + w * .5, y + h), (x + w * .25, y + h * .42), (x, y + h * .75)]
+    axis.add_patch(Polygon(pts, closed=True, facecolor=color, edgecolor="#b8780a", linewidth=0.8))
+
+
+def make_activity_chart(daily, user_name="Пользователь", username=None, avatar_bytes=None, premium=False):
     """Создаёт единую PNG-карточку профиля с графиком и сводкой за 365 дней."""
     try:
         import matplotlib
@@ -963,22 +1137,27 @@ def make_activity_chart(daily, user_name="Пользователь", username=No
     busiest_index = max(range(12), key=lambda i: values[i])
     busiest = month_names[months[busiest_index].month - 1] if total_365 else "—"
     bg, panel, fg, muted, blue = "#0b111c", "#172337", "#e8eef8", "#9baec8", "#3196f5"
+    bar_edge, grid, card_edge = "#55adff", "#29384c", "#1d2b40"
+    if premium:  # у владельцев Telegram Premium карточка в золотых тонах
+        bg, panel, muted, blue = "#120d1f", "#241a3a", "#b7a9d6", "#f7b733"
+        bar_edge, grid, card_edge = "#ffd978", "#3a2d57", "#f7b733"
+        panel = "#1b1331"
 
     fig = plt.figure(figsize=(11.7, 8.6), dpi=120, facecolor=bg)
-    gs = fig.add_gridspec(2, 1, height_ratios=[0.78, 0.22], hspace=0.16,
-                          left=0.085, right=0.97, top=0.88, bottom=0.08)
-    ax = fig.add_subplot(gs[0])
+    # свои рамки: график и три карточки выровнены по одной ширине
+    ax = fig.add_axes([0.112, 0.31, 0.853, 0.545] if premium else [0.105, 0.31, 0.86, 0.545])
     ax.set_facecolor(bg)
-    ax.bar(range(12), values, width=0.72, color=blue, edgecolor="#55adff", linewidth=0.6)
+    bars = ax.bar(range(12), values, width=0.72, color=blue, edgecolor=bar_edge, linewidth=0.6)
     ax.set_xticks(range(12))
     ax.set_xticklabels([month_names[m.month - 1] for m in months], color=fg, fontsize=11)
     ax.tick_params(axis="y", colors=muted, labelsize=10)
     ax.set_ylabel("Сообщения", color=fg, fontsize=12, labelpad=12)
-    ax.grid(axis="y", color="#29384c", linewidth=0.8)
+    ax.grid(axis="y", color=grid, linewidth=0.8)
     ax.set_axisbelow(True)
     for spine in ax.spines.values():
         spine.set_visible(False)
     ax.set_ylim(bottom=0, top=max(1, max(values) * 1.18))
+    ax.set_xlim(-0.6, 11.6)
     for i, value in enumerate(values):
         ax.text(i, value + max(0.04, max(values) * 0.025), str(value),
                 ha="center", va="bottom", color=fg, fontsize=10)
@@ -986,7 +1165,8 @@ def make_activity_chart(daily, user_name="Пользователь", username=No
     title = f"{user_name}"
     if username:
         title += f"  ·  @{username}"
-    title_x = 0.085
+    title_x = 0.165 if premium else 0.085
+    has_avatar = False
     if avatar_bytes:
         try:
             from PIL import Image, ImageDraw
@@ -998,14 +1178,23 @@ def make_activity_chart(daily, user_name="Пользователь", username=No
             mask = Image.new("L", (160, 160), 0)
             ImageDraw.Draw(mask).ellipse((0, 0, 159, 159), fill=255)
             avatar.putalpha(mask)
-            avatar_ax = fig.add_axes([0.085, 0.91, 0.065, 0.07])
+            if premium:  # золотое кольцо вокруг аватарки
+                ImageDraw.Draw(avatar).ellipse(
+                    (0, 0, 159, 159), outline=(247, 183, 51, 255), width=9
+                )
+            avatar_ax = fig.add_axes([0.085, 0.905 if premium else 0.91, 0.065, 0.07])
             avatar_ax.imshow(avatar)
             avatar_ax.axis("off")
             title_x = 0.165
+            has_avatar = True
         except Exception:
             pass
     fig.text(title_x, 0.955, title, color=fg, fontsize=19, fontweight="bold", ha="left")
-    fig.text(title_x, 0.91, f"АКТИВНОСТЬ ЗА 365 ДНЕЙ  •  {total_365:,} СООБЩЕНИЙ".replace(",", " "),
+    if premium:
+        fig.text(0.8675, 0.955, "★  TELEGRAM PREMIUM", color="#ffd978", fontsize=12,
+                 fontweight="bold", ha="center", va="center", zorder=30)
+    fig.text(title_x + (0.028 if premium else 0), 0.91,
+             f"АКТИВНОСТЬ ЗА 365 ДНЕЙ  •  {total_365:,} СООБЩЕНИЙ".replace(",", " "),
              color=muted, fontsize=11, ha="left")
 
     cards = [
@@ -1013,28 +1202,171 @@ def make_activity_chart(daily, user_name="Пользователь", username=No
         ("САМЫЙ АКТИВНЫЙ МЕСЯЦ", busiest, ""),
         ("ВСЕГО СООБЩЕНИЙ", f"{sum(daily.values()):,}".replace(",", " "), "за всё время"),
     ]
-    ax_cards = fig.add_subplot(gs[1])
+    ax_cards = fig.add_axes([0.03, 0.035, 0.945, 0.2])
     ax_cards.set_axis_off()
     for i, (label, value, suffix) in enumerate(cards):
-        x = i / 3 + 0.012
-        width = 0.309
-        rect = FancyBboxPatch((x, 0.04), width, 0.88,
-                              boxstyle="round,pad=0.012,rounding_size=0.035",
+        x, width, off = i * 0.345, 0.31, 0.03
+        rect = FancyBboxPatch((x, 0.03), width, 0.94,
+                              boxstyle="round,pad=0,rounding_size=0.022",
+                              mutation_aspect=ax_cards.bbox.width / ax_cards.bbox.height,
                               transform=ax_cards.transAxes, facecolor=panel,
-                              edgecolor="#1d2b40", linewidth=0.8)
+                              edgecolor=card_edge, linewidth=1.8 if premium else 0.9)
+        label_x = x + (0.095 if premium else off)  # у Premium слева иконка
         ax_cards.add_patch(rect)
-        ax_cards.text(x + 0.025, 0.69, label, transform=ax_cards.transAxes,
+        ax_cards.text(label_x, 0.69, label, transform=ax_cards.transAxes,
                       color=muted, fontsize=9, va="center")
-        ax_cards.text(x + 0.025, 0.36, value, transform=ax_cards.transAxes,
-                      color=blue, fontsize=21, fontweight="bold", va="center")
+        ax_cards.text(x + off, 0.36, value, transform=ax_cards.transAxes,
+                      color=blue, fontsize=24 if premium else 21,
+                      fontweight="bold", va="center")
         if suffix:
-            ax_cards.text(x + 0.025, 0.13, suffix, transform=ax_cards.transAxes,
+            ax_cards.text(x + off, 0.13, suffix, transform=ax_cards.transAxes,
                           color=fg, fontsize=9, va="center")
 
+    if premium:
+        try:
+            ax.patch.set_alpha(0)
+            ax_cards.patch.set_alpha(0)
+            initial = (user_name or "?").strip()[:1]
+            front, inv = _premium_art(fig, ax, ax_cards, list(bars), has_avatar, initial)
+            # корона на аватарке и рядом с самым активным месяцем
+            _draw_crown(front, 0.082, 0.965, 0.03, 0.03)
+            if total_365:
+                _draw_crown(front, 0.03 + 0.945 * (0.345 + 0.03) + 0.07, 0.093, 0.022, 0.026)
+        except Exception as e:
+            print("Не удалось нарисовать Premium-оформление:", e)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", facecolor=bg)
     plt.close(fig)
     return buf.getvalue()
+
+
+# ---------- «топ»: окончания и варианты ----------
+TOP_PERIODS = {
+    "day": {"день", "дня", "дни", "дне", "сегодня"},
+    "week": {"неделя", "недели", "неделю", "нед"},
+    "month": {"месяц", "месяца", "мес"},
+    "year": {"год", "года", "году"},
+    "all": {"вся", "все", "всю", "всего", "всегда", "время", "история", "истории"},
+}
+
+
+def parse_top_command(lower):
+    """«топ недели» = «топ неделя»: возвращает day/week/month/year/all или None."""
+    match = re.fullmatch(r"топ\s+([а-яе]+)[\s!.?,]*", lower.replace("ё", "е"))
+    if not match:
+        return None
+    word = match.group(1)
+    for period, words in TOP_PERIODS.items():
+        if word in words:
+            return period
+    return None
+
+
+# ---------- описание и награды в профиле ----------
+ABOUT_MAX = 150
+AWARD_MAX = 60
+AWARDS_MAX = 10
+LINK_RE = re.compile(r"(https?://|www\.|t\.me|tg://|@\w*\.\w)", re.I)
+
+
+def clean_user_text(value):
+    return " ".join(ZERO_WIDTH.sub("", value).split())
+
+
+def defang(value):
+    """Ломает @упоминание, чтобы текст из профиля никого не пинговал."""
+    return value.replace("@", "@\u2060")
+
+
+def get_about(chat_id, user_id):
+    with sqlite3.connect(DB) as con:
+        row = con.execute(
+            "SELECT about FROM user_profiles WHERE chat_id=? AND user_id=?",
+            (chat_id, user_id)
+        ).fetchone()
+    return row[0] if row and row[0] else ""
+
+
+def set_about(chat_id, user_id, text):
+    with sqlite3.connect(DB) as con:
+        if text:
+            con.execute(
+                "INSERT INTO user_profiles (chat_id, user_id, about) VALUES (?, ?, ?) "
+                "ON CONFLICT(chat_id, user_id) DO UPDATE SET about=excluded.about",
+                (chat_id, user_id, text)
+            )
+        else:
+            con.execute(
+                "DELETE FROM user_profiles WHERE chat_id=? AND user_id=?",
+                (chat_id, user_id)
+            )
+
+
+def get_awards(chat_id, user_id):
+    with sqlite3.connect(DB) as con:
+        return [row[0] for row in con.execute(
+            "SELECT title FROM user_awards WHERE chat_id=? AND user_id=? ORDER BY id",
+            (chat_id, user_id)
+        ).fetchall()]
+
+
+def add_award(chat_id, user_id, title, given_by):
+    """False, если у пользователя уже максимум наград."""
+    if len(get_awards(chat_id, user_id)) >= AWARDS_MAX:
+        return False
+    with sqlite3.connect(DB) as con:
+        con.execute(
+            "INSERT INTO user_awards (chat_id, user_id, title, given_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (chat_id, user_id, title, given_by, datetime.now(timezone.utc).isoformat())
+        )
+    return True
+
+
+def remove_award(chat_id, user_id, number=None):
+    """Снимает награду по номеру (None — последнюю, 'all' — все).
+    Возвращает список снятых названий (пустой, если снимать нечего)."""
+    with sqlite3.connect(DB) as con:
+        rows = con.execute(
+            "SELECT id, title FROM user_awards WHERE chat_id=? AND user_id=? ORDER BY id",
+            (chat_id, user_id)
+        ).fetchall()
+        if not rows:
+            return []
+        if number == "all":
+            chosen = rows
+        elif number is None:
+            chosen = [rows[-1]]
+        elif 1 <= number <= len(rows):
+            chosen = [rows[number - 1]]
+        else:
+            return []
+        con.executemany(
+            "DELETE FROM user_awards WHERE id=?", [(row[0],) for row in chosen]
+        )
+    return [row[1] for row in chosen]
+
+
+def is_name_whitelisted(chat_id, user_id):
+    with sqlite3.connect(DB) as con:
+        return con.execute(
+            "SELECT 1 FROM name_whitelist WHERE chat_id=? AND user_id=?",
+            (chat_id, user_id)
+        ).fetchone() is not None
+
+
+def set_name_whitelist(chat_id, user_id, trusted):
+    with sqlite3.connect(DB) as con:
+        if trusted:
+            con.execute(
+                "INSERT OR IGNORE INTO name_whitelist (chat_id, user_id) VALUES (?, ?)",
+                (chat_id, user_id)
+            )
+        else:
+            con.execute(
+                "DELETE FROM name_whitelist WHERE chat_id=? AND user_id=?",
+                (chat_id, user_id)
+            )
 
 
 def build_profile_text(chat_id, user, tg_status, stats):
@@ -1042,16 +1374,34 @@ def build_profile_text(chat_id, user, tg_status, stats):
     lines = [f'👤 <b>Это пользователь</b> <a href="tg://user?id={user.id}">{name}</a>']
     if user.username:
         lines.append(f"🔗 @{html.escape(user.username)}")
+    if getattr(user, "is_premium", False):
+        lines.append("💎 Telegram Premium")
     if tg_status == "creator":
         lines.append("👑 Владелец этого чата")
     elif tg_status == "administrator":
         lines.append("🛡 Телеграм-админ этого чата")
+    left = tg_status in ("left", "kicked")
+    if tg_status == "kicked":
+        lines.append("🚫 Пользователя нет в чате (заблокирован)")
+    elif left:
+        lines.append("🚪 Пользователя нет в чате")
+    about = get_about(chat_id, user.id)
+    if about:
+        lines.append(f"📝 {html.escape(defang(about))}")
     lines.append("")
     lines.append(f"⭐ Ранг: {RANK_NAMES.get(get_rank(chat_id, user.id), 'Пользователь')}")
     lines.append(f"⚠️ Варны: {len(get_warns(chat_id, user.id))}")
+    awards = get_awards(chat_id, user.id)
+    if awards:
+        lines.append("")
+        lines.append("🏅 <b>Награды:</b>")
+        lines.extend(f"• {html.escape(defang(title))}" for title in awards)
     lines.append("")
     if stats:
-        lines.append(f"🏠 Гражданин этого чата {citizen_text(stats['first_seen'])}")
+        if left:
+            lines.append(f"🏚 Был гражданином этого чата {citizen_text(stats['first_seen'])}")
+        else:
+            lines.append(f"🏠 Гражданин этого чата {citizen_text(stats['first_seen'])}")
         first = stats["first_seen"].astimezone(LOCAL_TZ).strftime("%d.%m.%Y")
         lines.append(f"Первое появление: {first}")
         lines.append(f"Последний актив: {ago_text(stats['last_seen'])}")
@@ -1070,8 +1420,16 @@ async def send_profile(message: Message, user):
     try:
         member = await message.bot.get_chat_member(chat_id, user.id)
         tg_status = member.status
-    except Exception:
-        tg_status = None
+        # Ограниченный участник, который уже вышел, тоже «нет в чате».
+        if tg_status == "restricted" and getattr(member, "is_member", True) is False:
+            tg_status = "left"
+    except Exception as e:
+        err = str(e).lower()
+        # Telegram не находит человека среди участников — значит, его нет в чате.
+        if "user not found" in err or "participant_id_invalid" in err:
+            tg_status = "left"
+        else:
+            tg_status = None
 
     stats = get_user_stats(chat_id, user.id)
     text = build_profile_text(chat_id, user, tg_status, stats)
@@ -1093,17 +1451,23 @@ async def send_profile(message: Message, user):
         print(f"Не удалось загрузить аватар пользователя {user.id}: {e}")
 
     png = await asyncio.to_thread(
-        make_activity_chart, daily, user.full_name, user.username, avatar_bytes
+        make_activity_chart, daily, user.full_name, user.username, avatar_bytes,
+        bool(getattr(user, "is_premium", False))
     )
     if png:
-        # Telegram ограничивает подпись к фото 1024 символами.
+        # Telegram ограничивает подпись к фото 1024 символами:
+        # длинный профиль отправляем фото + отдельным сообщением (без обрезки HTML).
         if len(text) > 1024:
-            text = text[:1021] + "..."
-        await message.reply_photo(
-            BufferedInputFile(png, filename="profile.png"),
-            caption=text,
-            parse_mode="HTML",
-        )
+            photo_msg = await message.reply_photo(
+                BufferedInputFile(png, filename="profile.png")
+            )
+            await photo_msg.reply(text, parse_mode="HTML")
+        else:
+            await message.reply_photo(
+                BufferedInputFile(png, filename="profile.png"),
+                caption=text,
+                parse_mode="HTML",
+            )
     else:
         # Резервный вариант, если построить изображение не удалось.
         await message.reply(text, parse_mode="HTML")
@@ -1138,11 +1502,12 @@ SETTINGS_TEXT = (
 )
 
 INFO_TEXT = (
-    "ℹ️ <b>Информация</b>\n\n"
-    "TDS Bot — модератор для групп:\n"
+    f"ℹ️ <b>Информация</b>\n\n"
+    f"TDS Bot {BOT_VERSION} — модератор для групп:\n"
     "• варны, муты и баны\n"
     "• автоматические триггеры на слова и фразы\n"
-    "• система рангов для администрации\n\n"
+    "• система рангов для администрации\n"
+    "• профили: карточка «кто я», описание и награды\n\n"
     "Добавь меня в группу и выдай права администратора "
     "(удаление сообщений и блокировка участников)."
 )
@@ -1291,6 +1656,49 @@ _NAME_GLUED_RE = re.compile(r"^([a-z]{4,}?)([a-z]{4,})\d{0,6}$")
 _LATIN_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z'\-]{1,}$")
 
 
+# Слова, которые НЕ бывают фамилией: «john_pro», «alex_gaming», «tom_cat» — это
+# обычные ники, а не «имя_фамилия». Такие ники и имена бот не считает подозрительными.
+NAME_SKIP_WORDS = {
+    "pro", "official", "gaming", "game", "games", "gamer", "music", "shop",
+    "store", "news", "team", "club", "channel", "fan", "fans", "art", "dev",
+    "bot", "studio", "media", "design", "coach", "blog", "life", "world",
+    "wolf", "cat", "dog", "king", "queen", "power", "boy", "girl", "man",
+    "live", "tv", "radio", "play", "plays", "stream", "streams", "tech",
+    "crypto", "trade", "trader", "trading", "invest", "fitness", "travel",
+    "photo", "foto", "video", "films", "movie", "cars", "auto", "moto",
+    "support", "admin", "help", "service", "group", "chat", "ua", "ru",
+    "kz", "by", "us", "uk", "the", "real", "original", "lord", "boss",
+    "master", "ninja", "shadow", "dark", "fire", "ice", "star", "stars",
+}
+# Частые английские фамилии — для слитных ников вроде «emilyjohnson».
+COMMON_SURNAMES = {
+    "smith", "johnson", "williams", "brown", "jones", "miller", "davis",
+    "garcia", "wilson", "anderson", "taylor", "thomas", "moore", "martin",
+    "jackson", "thompson", "white", "harris", "clark", "lewis", "robinson",
+    "walker", "young", "allen", "wright", "scott", "hill", "green", "adams",
+    "baker", "nelson", "carter", "mitchell", "roberts", "turner", "phillips",
+    "campbell", "parker", "evans", "edwards", "collins", "stewart", "morris",
+    "murphy", "cook", "rogers", "morgan", "cooper", "peterson", "reed",
+    "bailey", "kelly", "howard", "ward", "richardson", "wood", "watson",
+    "brooks", "bennett", "gray", "hughes", "price", "sanders", "myers",
+    "ross", "foster", "powell", "jenkins", "perry", "russell", "sullivan",
+    "fisher", "henderson", "ford", "hamilton", "graham", "wallace", "jordan",
+    "owens", "reynolds", "gibson", "ellis", "stone", "murray", "lopez",
+    "gonzalez", "hernandez", "martinez", "rodriguez", "perez", "sanchez",
+    "ramirez", "torres", "flores", "rivera", "bryant", "alexander", "russo",
+}
+_SURNAME_SUFFIXES = (
+    "son", "sen", "man", "ton", "ley", "ner", "ers", "ins", "ez", "ell",
+    "well", "wood", "field", "berg", "stein", "ski", "ing", "ard", "ett",
+)
+
+
+def _surname_like(word):
+    return word in COMMON_SURNAMES or (
+        len(word) >= 6 and word.endswith(_SURNAME_SUFFIXES)
+    )
+
+
 def username_looks_like_name(username):
     """True, если ник похож на «имя_фамилия» латиницей."""
     if not username:
@@ -1298,14 +1706,19 @@ def username_looks_like_name(username):
     u = username.lower()
     match = _NAME_SEP_RE.match(u)
     if match:
+        first, last = match.groups()
+        # «john_pro», «alex_gaming», «tom_ua» — не фамилия.
+        if last in NAME_SKIP_WORDS or len(last) < 3:
+            return False
         if not NAME_CHECK_ENGLISH_ONLY:
             return True
-        return match.group(1) in ENGLISH_FIRST_NAMES
-    # Слитное написание определяем только по списку имён (иначе слишком
-    # много ложных срабатываний). Имя берём от 4 букв, фамилию — от 4 букв.
+        return first in ENGLISH_FIRST_NAMES
+    # Слитное написание определяем только по списку имён и только если
+    # остаток похож на фамилию: «jamessmith99» — да, «markdown» и «johnnyboy» — нет.
     for first in ENGLISH_FIRST_NAMES:
         if len(first) >= 4 and u.startswith(first):
-            if re.fullmatch(r"[a-z]{4,}\d{0,6}", u[len(first):]):
+            rest = re.fullmatch(r"([a-z]{4,})\d{0,6}", u[len(first):])
+            if rest and rest.group(1) not in NAME_SKIP_WORDS and _surname_like(rest.group(1)):
                 return True
     return False
 
@@ -1355,6 +1768,8 @@ def display_name_looks_like_name(full_name):
     if not (_LATIN_WORD_RE.match(first) and _LATIN_WORD_RE.match(last)):
         return False
     if not (first[0].isupper() and last[0].isupper()):
+        return False
+    if last.lower() in NAME_SKIP_WORDS:  # «Anna Official», «Mark Pro»
         return False
     if NAME_CHECK_ENGLISH_ONLY:
         return first.lower() in ENGLISH_FIRST_NAMES
@@ -1591,8 +2006,32 @@ async def send_check_card(message, user, level, score, signals, caption):
         await message.answer(caption, parse_mode="HTML")
 
 
+async def name_check_exempt(message, user):
+    """Причина, по которой проверку ника/имени пропускаем, или None.
+    Исключения: доверенные, администрация, Телеграм-админы, старожилы чата."""
+    chat_id = message.chat.id
+    if is_name_whitelisted(chat_id, user.id):
+        return "в списке доверенных"
+    if get_rank(chat_id, user.id) != 0:
+        return "из администрации бота"
+    try:
+        member = await message.bot.get_chat_member(chat_id, user.id)
+        if member.status in ("administrator", "creator"):
+            return "админ Телеграм"
+    except Exception as e:
+        print("Не удалось проверить статус новичка:", e)
+    stats = get_user_stats(chat_id, user.id)
+    if stats and stats["total"] > 0:
+        return "уже писал в этом чате"
+    return None
+
+
 async def handle_name_check(message, user):
     chat_id = message.chat.id
+    exempt = await name_check_exempt(message, user)
+    if exempt:
+        print(f"Проверка ника новичка {user.id}: пропущена ({exempt})")
+        return
     level, reasons, score, signals = name_check_report(user)
     name = html.escape(display_user(user))
     full = html.escape(user.full_name)
@@ -1776,12 +2215,13 @@ async def moderation(message: Message):
         return
 
     # Рейтинги активности доступны всем участникам чата.
-    top_commands = {
-        "топ дня": "day", "топ недели": "week", "топ месяца": "month",
-        "топ года": "year", "топ вся": "all",
-    }
-    if lower in top_commands:
-        await message.answer(format_activity_top(chat_id, top_commands[lower]))
+    # «топ недели» = «топ неделя», «топ месяца» = «топ месяц» и т.д.
+    top_period = parse_top_command(lower)
+    if top_period:
+        await message.answer(
+            format_activity_top(chat_id, top_period),
+            parse_mode="HTML", disable_web_page_preview=True,
+        )
         return
 
     # Карточка профиля доступна всем.
@@ -1803,10 +2243,181 @@ async def moderation(message: Message):
                 member = await message.bot.get_chat_member(chat_id, found_id)
             except Exception:
                 member = None
-        if not member:
-            await message.answer("Не нашёл такого пользователя в чате.")
-        else:
+        if member:
             await send_profile(message, member.user)
+            return
+        # Telegram не отдаёт вышедшего участника — берём то, что бот о нём помнит.
+        known = None
+        if found_id:
+            with sqlite3.connect(DB) as con:
+                row = con.execute(
+                    "SELECT name FROM user_names WHERE user_id=?", (found_id,)
+                ).fetchone()
+                uname = con.execute(
+                    "SELECT username FROM usernames WHERE user_id=?", (found_id,)
+                ).fetchone()
+            if row:
+                known = User(
+                    id=found_id, is_bot=False, first_name=row[0],
+                    username=uname[0] if uname else None,
+                )
+        if known:
+            await send_profile(message, known)
+        else:
+            await message.answer("Не нашёл такого пользователя в чате.")
+        return
+
+    # ---------- ОПИСАНИЕ, НАГРАДЫ, ДОВЕРЕННЫЕ ----------
+    if lower == "описание" or lower.startswith("описание "):
+        rest = clean_user_text(text[len("описание"):])
+        if not rest:
+            current = get_about(chat_id, user_id)
+            if current:
+                await message.answer(f"📝 Твоё описание: {defang(current)}\n\nИзменить: описание новый текст")
+            else:
+                await message.answer("📝 У тебя пока нет описания.\nНапиши: описание твой текст (до "
+                                     f"{ABOUT_MAX} символов).")
+            return
+        if LINK_RE.search(rest):
+            await message.answer("🚫 Ссылки и @ники в описании запрещены.")
+            return
+        if len(rest) > ABOUT_MAX:
+            await message.answer(
+                f"Описание слишком длинное: максимум {ABOUT_MAX} символов, у тебя {len(rest)}."
+            )
+            return
+        set_about(chat_id, user_id, rest)
+        await message.answer("✅ Описание сохранено. Оно появится в карточке «кто я».")
+        return
+
+    if lower in ("-описание", "удалить описание"):
+        replied = message.reply_to_message.from_user if message.reply_to_message else None
+        if replied and replied.id != user_id:
+            if get_rank(chat_id, user_id) not in (1, 2):
+                await message.answer("⛔ Чужое описание может убрать только главный админ или админ.")
+                return
+            set_about(chat_id, replied.id, "")
+            await message.answer(f"✅ Описание {display_user(replied)} удалено.")
+        else:
+            set_about(chat_id, user_id, "")
+            await message.answer("✅ Твоё описание удалено.")
+        return
+
+    if lower == "награды":
+        replied = message.reply_to_message.from_user if message.reply_to_message else None
+        target = replied if replied and not replied.is_bot else message.from_user
+        awards = get_awards(chat_id, target.id)
+        who = "Твои награды" if target.id == user_id else f"Награды {target.full_name}"
+        if not awards:
+            await message.answer(f"🏅 {who}: пока нет.")
+        else:
+            await message.answer(
+                f"🏅 {who}:\n" + "\n".join(f"{i}. {defang(t)}" for i, t in enumerate(awards, 1))
+            )
+        return
+
+    if lower == "наградить" or lower.startswith("наградить "):
+        if get_rank(chat_id, user_id) not in (1, 2):
+            await message.answer("⛔ Награды выдают только главный админ и админ.")
+            return
+        title = clean_user_text(text[len("наградить"):])
+        if not message.reply_to_message:
+            await message.answer("Формат: наградить название награды (ответом на сообщение участника).")
+            return
+        target = await get_target(message)
+        if not target:
+            return
+        if not title:
+            await message.answer("Напиши название награды: наградить Лучший участник месяца")
+            return
+        if target.id == user_id and user_id != MAIN_ADMIN_ID:
+            await message.answer("Нельзя наградить самого себя.")
+            return
+        if LINK_RE.search(title):
+            await message.answer("🚫 Ссылки и @ники в названии награды запрещены.")
+            return
+        if len(title) > AWARD_MAX:
+            await message.answer(f"Название слишком длинное: максимум {AWARD_MAX} символов.")
+            return
+        if not add_award(chat_id, target.id, title, user_id):
+            await message.answer(
+                f"У {target.full_name} уже максимум наград ({AWARDS_MAX}). "
+                "Сначала сними одну: снять награду."
+            )
+            return
+        await message.answer(f"🏅 {target.full_name} получил награду: «{title}».")
+        return
+
+    if lower == "снять награду" or lower.startswith("снять награду "):
+        if get_rank(chat_id, user_id) not in (1, 2):
+            await message.answer("⛔ Забирать награды могут только главный админ и админ.")
+            return
+        target = await get_target(message)
+        if not target:
+            return
+        arg = lower[len("снять награду"):].strip()
+        if arg in ("все", "всё"):
+            number = "all"
+        elif arg.isdigit():
+            number = int(arg)
+        elif not arg:
+            number = None
+        else:
+            await message.answer("Формат: снять награду [номер или «все»] (ответом на сообщение).")
+            return
+        removed = remove_award(chat_id, target.id, number)
+        if not removed:
+            await message.answer(f"У {target.full_name} нет такой награды.")
+        elif len(removed) > 1:
+            await message.answer(f"✅ Все награды ({len(removed)}) сняты с {target.full_name}.")
+        else:
+            await message.answer(f"✅ Награда «{removed[0]}» снята с {target.full_name}.")
+        return
+
+    if lower in ("доверять", "не доверять") or lower.startswith(("доверять ", "не доверять ")):
+        if get_rank(chat_id, user_id) not in (1, 2):
+            await message.answer("⛔ Это может делать только главный админ или админ.")
+            return
+        trust = not lower.startswith("не ")
+        arg = text[len("доверять" if trust else "не доверять"):].strip()
+        if message.reply_to_message and message.reply_to_message.from_user:
+            target_id = message.reply_to_message.from_user.id
+        elif arg:
+            target_id = find_user_id(arg.split()[0])
+        else:
+            target_id = None
+        if not target_id:
+            await message.answer(
+                "Ответь командой на сообщение участника или укажи @username / ID."
+            )
+            return
+        set_name_whitelist(chat_id, target_id, trust)
+        if trust:
+            await message.answer(
+                "✅ Участник в списке доверенных: проверка ника и имени его больше не касается.\n"
+                f"Если он уже в муте или бане: размут {target_id} / разбан {target_id}."
+            )
+        else:
+            await message.answer("✅ Участник убран из доверенных: проверка ника и имени снова действует.")
+        return
+
+    # Проверка активности доступна всем участникам группы.
+    # Получение команды уже подтверждает связь с Telegram.
+    if lower == "бот":
+        db_ok, db_detail = check_database()
+        if db_ok:
+            await message.answer(
+                f"🟢 TDS Bot активен!\\n"
+                f"Версия: {BOT_VERSION}\\n"
+                f"Работает: {uptime_text()}\\n"
+                "База данных: доступна ✅"
+            )
+        else:
+            await message.answer(
+                f"🟡 TDS Bot отвечает, но есть проблема.\\n"
+                f"Версия: {BOT_VERSION}\\n"
+                f"База данных: ошибка ⚠️ ({db_detail})"
+            )
         return
 
     # Статус бота — только для администрации.
@@ -1817,7 +2428,8 @@ async def moderation(message: Message):
         await message.answer(build_status_text(False, checks, show_next=False))
         return
 
-    # Ручная проверка на скам — только для администрации.
+    # Ручная проверка — только для администрации.
+    # Ник и имя проверяются всегда; скам-база ChatCrawler — если она подключена.
     is_check = (
         (lower == "проверить" and message.reply_to_message)
         or lower.startswith("проверить @")
@@ -1826,27 +2438,50 @@ async def moderation(message: Message):
     if is_check:
         if get_rank(chat_id, user_id) == 0:
             return
-        if not CHATCRAWLER_API_KEY:
-            await message.answer(
-                "Проверка на скам сейчас не настроена."
-            )
-            return
+        target_user = None
         if message.reply_to_message and message.reply_to_message.from_user:
-            target_id = message.reply_to_message.from_user.id
+            target_user = message.reply_to_message.from_user
         else:
-            target_id = find_user_id(text.split(maxsplit=1)[1])
-        if not target_id:
+            found_id = find_user_id(text.split(maxsplit=1)[1])
+            if found_id:
+                try:
+                    target_user = (await message.bot.get_chat_member(chat_id, found_id)).user
+                except Exception:
+                    target_user = None
+        if not target_user:
             await message.answer("Не нашёл такого пользователя.")
             return
-        result = await check_chatcrawler(target_id)
+        if target_user.is_bot:
+            await message.answer("Ботов эта проверка не касается.")
+            return
+        level, reasons, score, signals = name_check_report(target_user)
+        shown = html.escape(display_user(target_user))
+        notes = []
+        if is_name_whitelisted(chat_id, target_user.id):
+            notes.append("ℹ️ Участник в списке доверенных: при входе его не проверяют.")
+        if level:
+            body = f"⚠️ {shown} (ID {target_user.id}): " + html.escape(" и ".join(reasons)) + "."
+        else:
+            body = f"✅ {shown} (ID {target_user.id}): ник и имя в порядке."
+        await send_check_card(
+            message, target_user, level, score, signals,
+            "\n".join([body] + notes)
+        )
+        if not CHATCRAWLER_API_KEY:
+            await message.answer(
+                "ℹ️ База скамеров ChatCrawler сейчас не подключена, "
+                "поэтому проверены только ник и имя."
+            )
+            return
+        result = await check_chatcrawler(target_user.id)
         if not result:
             reason = f" ({LAST_ANTISCAM_ERROR})" if LAST_ANTISCAM_ERROR else ""
             await message.answer(
-                f"Не удалось получить данные{reason}. "
+                f"Не удалось получить данные из базы скамеров{reason}. "
                 "Возможно, аккаунта нет в базе."
             )
             return
-        await message.answer(format_scam_report(target_id, result))
+        await message.answer(format_scam_report(target_user.id, result))
         return
 
     # Справка доступна главному админу и админу.
